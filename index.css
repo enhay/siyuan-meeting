@@ -134,7 +134,7 @@
 .meeting-record-btn:hover { background: var(--meeting-hover); }
 .meeting-record-btn:disabled { opacity: 0.5; cursor: default; }
 
-/* anarlog RecordingIcon: 10px 40% ping, 8px solid */
+/* Idle recording actions retain a static red dot; only live recording pulses. */
 .recording-icon {
   position: relative;
   width: 10px;
@@ -143,14 +143,6 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-}
-.recording-icon__ping {
-  position: absolute;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: rgba(239, 68, 68, 0.4);
-  animation: meeting-ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 .recording-icon__dot { position: relative; width: 8px; height: 8px; border-radius: 50%; background: #ef4444; }
 
@@ -178,7 +170,9 @@
 .meeting-controlbar .meeting-btn { font-size: 14px; }
 
 .meeting-controlbar__setup { position: relative; }
-.meeting-mode-picker > summary {
+.meeting-recording-preparation { display: flex; align-items: center; gap: 8px; }
+.meeting-mode-picker > summary,
+.meeting-recording-menu > summary {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -190,16 +184,23 @@
   list-style: none;
   cursor: pointer;
 }
-.meeting-mode-picker > summary::-webkit-details-marker { display: none; }
-.meeting-mode-picker > summary:hover { background: var(--meeting-hover); color: var(--b3-theme-on-background); }
-.meeting-mode-picker > summary .meeting-icon { width: 12px; height: 12px; }
-.meeting-mode {
+.meeting-mode-picker > summary::-webkit-details-marker,
+.meeting-recording-menu > summary::-webkit-details-marker { display: none; }
+.meeting-mode-picker > summary:hover,
+.meeting-recording-menu > summary:hover { background: var(--meeting-hover); color: var(--b3-theme-on-background); }
+.meeting-mode-picker > summary .meeting-icon,
+.meeting-recording-menu > summary .meeting-icon { width: 12px; height: 12px; }
+.meeting-recording-menu > summary { font-size: 14px; }
+.meeting-recording-menu [data-field="recording-entry-icon"] { display: flex; }
+.meeting-mode,
+.meeting-recording-menu__panel {
   display: flex;
   flex-direction: column;
   gap: 4px;
   width: 280px;
 }
-.meeting-mode button {
+.meeting-mode button,
+.meeting-recording-menu__panel button {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -213,8 +214,11 @@
   text-align: left;
   cursor: pointer;
 }
-.meeting-mode button small { color: var(--meeting-muted); font-size: 12px; line-height: 1.5; }
-.meeting-mode button:hover { background: var(--meeting-hover); }
+.meeting-mode button small,
+.meeting-recording-menu__panel button small { color: var(--meeting-muted); font-size: 12px; line-height: 1.5; }
+.meeting-mode button:hover,
+.meeting-recording-menu__panel button:hover { background: var(--meeting-hover); }
+.meeting-recording-menu__panel button:disabled { opacity: 0.5; cursor: default; }
 .meeting-mode button[aria-pressed="true"] { background: var(--meeting-faint); box-shadow: inset 2px 0 var(--b3-theme-primary); }
 .meeting-recording-settings label { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .meeting-recording-settings .b3-select { width: 100%; }
@@ -241,6 +245,7 @@
 .meeting-btn:disabled { opacity: 0.5; cursor: default; }
 .meeting-btn--start { background: transparent; border-color: var(--meeting-border); padding-left: 6px; }
 .meeting-btn--start:hover { background: var(--meeting-hover); }
+.meeting-btn--quiet { background: transparent; border-color: transparent; color: var(--meeting-muted); }
 .meeting-btn--outline { background: var(--b3-theme-background); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); }
 .meeting-btn--primary { background: var(--b3-theme-primary); border-color: var(--b3-theme-primary); color: var(--b3-theme-on-primary, #fff); }
 .meeting-btn--primary:hover { filter: brightness(1.05); }
@@ -889,7 +894,6 @@
 @keyframes meeting-caret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .recording-icon__ping,
   .meeting-page[data-phase="recording"] .meeting-live__dot::before,
   .meeting-topbar__ping,
   .meeting-topbar__badge,
@@ -900,6 +904,7 @@
 }
 
 .meeting-mode,
+.meeting-recording-menu__panel,
 .meeting-hotwords__panel {
   position: absolute; right: 0; top: 100%; z-index: 5; min-width: 240px;
   box-sizing: border-box; max-width: calc(100cqw - 32px); max-height: min(60vh, 420px); overflow: auto; padding: 12px;

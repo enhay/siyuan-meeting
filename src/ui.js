@@ -45,7 +45,7 @@ const ICON_PLAY_12 =
 const ICON_SPINNER = '<span class="meeting-spinner" aria-hidden="true"></span>';
 
 const RECORDING_ICON =
-  '<span class="recording-icon"><span class="recording-icon__ping"></span><span class="recording-icon__dot"></span></span>';
+  '<span class="recording-icon" aria-hidden="true"><span class="recording-icon__dot"></span></span>';
 
 function loadUiState(docId) {
   try {
@@ -334,23 +334,32 @@ function mountMeetingTab(plugin, tab) {
       </div>
       <div class="meeting-header__spacer"></div>
       <div class="meeting-header__actions">
-        <button class="meeting-btn" data-action="import-audio">添加已有录音</button>
         <button class="meeting-btn meeting-open-doc" data-action="open-doc">在思源文档中打开</button>
         <button class="meeting-icon-btn" data-action="more" data-menu="true" aria-haspopup="menu" aria-label="更多操作" title="更多">${icon("iconMeetingMore")}</button>
       </div>
       <div class="meeting-controlbar">
         <div class="meeting-controlbar__setup">
-          <details class="meeting-mode-picker">
-            <summary><span data-field="mode-label">线下会议</span>${icon("iconMeetingChevron")}</summary>
-            <div class="meeting-mode" role="group" aria-label="录音模式">
-              <button type="button" data-mode="offline"><span>线下会议</span><small>录下你和身边人的声音</small></button>
-              <button type="button" data-mode="online"><span>线上会议</span><small>同时录下麦克风和电脑播放的声音，请使用耳机</small></button>
+          <div class="meeting-recording-preparation" data-field="recording-preparation">
+            <details class="meeting-mode-picker">
+              <summary><span data-field="mode-label">线下会议</span>${icon("iconMeetingChevron")}</summary>
+              <div class="meeting-mode" role="group" aria-label="录音模式">
+                <button type="button" data-mode="offline"><span>线下会议</span><small>录下你和身边人的声音</small></button>
+                <button type="button" data-mode="online"><span>线上会议</span><small>同时录下麦克风和电脑播放的声音，请使用耳机</small></button>
+              </div>
+            </details>
+            <button class="meeting-btn meeting-btn--start" data-action="start">
+              ${RECORDING_ICON}
+              <span data-field="start-label">开始录音</span>
+            </button>
+            <button type="button" class="meeting-btn meeting-btn--quiet" data-action="cancel-recording">取消</button>
+          </div>
+          <details class="meeting-recording-menu">
+            <summary aria-label="补充录音"><span data-field="recording-entry-icon">${RECORDING_ICON}</span><span data-field="recording-entry-label">补录</span>${icon("iconMeetingChevron")}</summary>
+            <div class="meeting-recording-menu__panel">
+              <button type="button" data-action="prepare-recording"><span>现场补录</span><small>选择本段录音方式，新增一段录音</small></button>
+              <button type="button" data-action="import-audio"><span>添加已有录音</span><small>导入手机或录音笔保存的文件</small></button>
             </div>
           </details>
-          <button class="meeting-btn meeting-btn--start" data-action="start">
-            ${RECORDING_ICON}
-            <span data-field="start-label">开始录音</span>
-          </button>
         </div>
         <div class="meeting-controlbar__live">
           <span class="meeting-live">
@@ -459,6 +468,7 @@ function mountMeetingTab(plugin, tab) {
     devices: [],
     micDeviceId: "",
     recordingSettingsDialog: null,
+    recordingPreparation: false,
     mode: plugin.controller.getPrefs().mode || "offline",
     protyle: null,
     summaryProtyle: null,
@@ -630,16 +640,29 @@ function mountMeetingTab(plugin, tab) {
     });
   });
 
-  root.querySelector(".meeting-mode-picker").addEventListener("keydown", (event) => {
+  root.querySelectorAll(".meeting-mode-picker, .meeting-recording-menu").forEach((picker) => picker.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     event.preventDefault();
-    const picker = event.currentTarget;
     picker.open = false;
     picker.querySelector("summary").focus();
+  }));
+
+  action("prepare-recording").addEventListener("click", () => {
+    state.recordingPreparation = true;
+    root.querySelector(".meeting-recording-menu").open = false;
+    renderChrome(state, field, action);
+    root.querySelector(".meeting-mode-picker summary").focus();
+  });
+  action("cancel-recording").addEventListener("click", () => {
+    state.recordingPreparation = false;
+    root.querySelector(".meeting-mode-picker").open = false;
+    renderChrome(state, field, action);
+    root.querySelector(".meeting-recording-menu summary").focus();
   });
 
   action("import-audio").addEventListener("click", () => {
     if (!state.meeting?.isMeeting) return;
+    root.querySelector(".meeting-recording-menu").open = false;
     const dialog = openImport(state.meeting, () => refreshAll(state));
     onCleanup(() => dialog.destroy());
   });
@@ -911,13 +934,24 @@ function renderChrome(state, field, action) {
   setup.hidden = live;
   liveBar.hidden = !live;
   if (live) {
+    state.recordingPreparation = false;
     state.root.querySelector(".meeting-mode-picker").open = false;
+    state.root.querySelector(".meeting-recording-menu").open = false;
     state.recordingSettingsDialog?.destroy();
   }
 
   const hasSegments = Boolean(state.meeting?.segments) || state.recordings.length > 0;
-  rootSetText(field("start-label"), hasSegments ? "补录" : "开始录音");
+  rootSetText(field("start-label"), hasSegments ? "开始补录" : "开始录音");
+  field("recording-preparation").hidden = hasSegments && !state.recordingPreparation;
+  action("cancel-recording").hidden = !hasSegments;
+  const recordingMenu = state.root.querySelector(".meeting-recording-menu");
+  recordingMenu.hidden = hasSegments && state.recordingPreparation;
+  recordingMenu.querySelector("summary").setAttribute("aria-label", hasSegments ? "补充录音" : "更多录音方式");
+  field("recording-entry-icon").hidden = !hasSegments;
+  field("recording-entry-label").hidden = !hasSegments;
+  action("prepare-recording").hidden = !hasSegments;
   action("start").disabled = Boolean(anotherActive) || Boolean(state.hotwordsSaving) || state.meeting?.isMeeting === false;
+  action("prepare-recording").disabled = action("start").disabled;
   action("start").title = anotherActive ? "已有其他会议在录音" : hasSegments ? "在原会议下新增录音段" : "开始录音";
 
   state.root.querySelectorAll("[data-mode]").forEach((button) => {
