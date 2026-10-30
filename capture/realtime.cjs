@@ -183,8 +183,8 @@ class RealtimeChannel {
             if (this.socket !== socket) return;
             if (item.error) {
               this.rejected = item.account;
-              this.owner.notice(item.error);
               this.disconnect();
+              this.owner.notice(item.error);
               return;
             }
             if (item.ack && !this.ready) {
@@ -192,6 +192,7 @@ class RealtimeChannel {
               this.sessions++;
               if (this.owner.connections.every((connection) => connection === this || connection.ready)) {
                 this.owner.error = "";
+                this.owner.report();
               }
             }
             const label = "";
@@ -232,31 +233,31 @@ class RealtimeChannel {
             }
           }
         } catch {
-          this.owner.notice("实时转写返回内容无法读取，录音仍在保存；结束后可以补齐转写。");
           this.disconnect();
+          this.owner.notice("实时转写返回内容无法读取。");
         }
       };
       socket.onerror = () => {
         if (this.socket !== socket) return;
-        this.owner.notice("实时转写连接中断，录音仍在保存；结束后可以补齐转写。");
         this.disconnect();
+        this.owner.notice("实时转写连接中断。");
       };
       socket.onclose = () => {
         if (this.socket === socket) {
-          this.owner.notice("实时转写连接中断，录音仍在保存；结束后可以补齐转写。");
           this.disconnect();
+          this.owner.notice("实时转写连接中断。");
         }
       };
       // A connection that never completes the service handshake must not hold
       // the bounded audio queue forever.
       this.handshakeTimer = setTimeout(() => {
         if (this.socket === socket && !this.ready) {
-          this.owner.notice("实时转写连接未能建立，录音仍在保存；结束后可以补齐转写。");
           this.disconnect();
+          this.owner.notice("实时转写连接未能建立。");
         }
       }, BUFFER_MS);
     } catch {
-      this.owner.notice("实时转写连接失败，录音仍在保存；结束后可以补齐转写。");
+      this.owner.notice("实时转写连接失败。");
       this.retryAt = Date.now() + 1000;
     } finally {
       this.connecting = false;
@@ -373,7 +374,7 @@ class RealtimeTranscriber {
     this.WebSocket = Socket;
     this.gaps = [];
     this.sentences = [];
-    this.error = enabled && !configured ? "尚未配置转写服务，实时转写没有进行；录音仍在保存，可在会议设置中配置。" : "";
+    this.error = enabled && !configured ? "尚未配置转写服务，本段未进行实时转写。" : "";
     this.lastReport = 0;
     this.reported = "";
     this.finished = false;
@@ -404,6 +405,7 @@ class RealtimeTranscriber {
     const gaps = this.snapshotGaps();
     const update = {
       gaps,
+      connected: this.connections.length > 0 && this.connections.every((connection) => connection.ready),
       status: !this.enabled ? "none"
         : !this.configured ? "incomplete"
           : final ? (!gaps.length ? "done" : "incomplete") : "recording",
@@ -469,7 +471,7 @@ class RealtimeTranscriber {
     this.finished = true;
     if (this.enabled) {
       this.configured = false;
-      this.error = this.error || "实时转写已中断，录音仍可保存；结束后可以补齐转写。";
+      this.error = this.error || "实时转写已中断。";
     }
     for (const connection of this.connections) connection.abort();
     this.connections = [];

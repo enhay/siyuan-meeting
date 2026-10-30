@@ -3,6 +3,36 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { RealtimeTranscriber } = require("../capture/realtime.cjs");
 
+test("realtime connection reports follow service acknowledgement and recovery clears the interruption", async (t) => {
+  const sockets = [], reports = [];
+  class Socket {
+    constructor() { this.readyState = 1; this.bufferedAmount = 0; sockets.push(this); }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1,
+    enabled: true, configured: true, requestUrl: async () => "wss://synthetic",
+    WebSocket: Socket, emit: report => reports.push(report) });
+  t.after(() => realtime.abort());
+  realtime.report();
+  assert.equal(reports.at(-1).connected, false);
+  realtime.push(new Float32Array(3200), 0);
+  await Promise.resolve();
+  assert.equal(reports.at(-1).connected, false);
+  sockets[0].onmessage({ data: JSON.stringify({ code: 0 }) });
+  assert.equal(reports.at(-1).connected, true);
+  sockets[0].onerror();
+  assert.equal(reports.at(-1).connected, false);
+  assert.notEqual(reports.at(-1).error, "");
+  const afterRetry = Date.now() + 2000;
+  t.mock.method(Date, "now", () => afterRetry);
+  realtime.push(new Float32Array(3200), 200);
+  await Promise.resolve();
+  sockets[1].onmessage({ data: JSON.stringify({ code: 0 }) });
+  assert.equal(reports.at(-1).connected, true);
+  assert.equal(reports.at(-1).error, "");
+});
+
 test("a lost realtime acknowledgement becomes an audio-relative gap while pause time never enters the transcript", async () => {
   let now = 0, timerId = 0;
   const timers = new Map(), sockets = [], reports = [], sent = [];

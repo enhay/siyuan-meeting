@@ -162,7 +162,7 @@ class TranscriptionManager {
     const missing = this.persistenceGaps.get(key) || [];
     const gaps = mergeGaps([...(message.gaps || []), ...missing]);
     const status = message.final && missing.length ? "incomplete" : message.status || "recording";
-    const error = missing.length ? "部分转写未能写入会议，录音仍已保存；结束后可补齐缺口" : message.error || "";
+    const error = missing.length ? "部分转写未能写入会议" : message.error || "";
     await this.setState(meeting, recordingId, status, error, {
       transcriptionIssue: message.configurationRequired && !missing.length ? "configuration-required" : "",
       gaps, ...(message.meta ? { realtimeEnabled: Boolean(message.meta.realtimeEnabled) } : {}),

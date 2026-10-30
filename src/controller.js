@@ -154,6 +154,7 @@ class MeetingController {
       needsAttention: "",
       notice: "",
       realtimeNotice: "",
+      realtimeConnected: false,
       realtimeEnabled: false,
       realtimeConfigured: false,
       realtimeEngine: "large",
@@ -443,6 +444,7 @@ class MeetingController {
     this.state.meeting = meeting;
     this.state.recordingId = crypto.randomUUID();
     this.state.realtimeNotice = "";
+    this.state.realtimeConnected = false;
     this.state.realtimeEnabled = this.prefs.realtimeTranscription !== false;
     this.state.realtimeService = this.plugin.transcription.service();
     this.state.realtimeConfigured = this.plugin.transcription.isConfigured(this.state.realtimeService);
@@ -801,6 +803,7 @@ class MeetingController {
       const meeting = this.state.meeting;
       if (!meeting || message.recordingId !== this.state.recordingId) return;
       this.state.realtimeNotice = message.error || "";
+      this.state.realtimeConnected = Boolean(message.connected);
       const capture = this.capture;
       this.realtimeWrite = this.realtimeWrite.then(async () => {
         const persisted = await this.plugin.transcription.onRealtime(meeting, message.recordingId, message);
@@ -812,7 +815,7 @@ class MeetingController {
           });
         }
       }).catch(() => {
-        this.state.realtimeNotice = "实时转写尚未全部写入会议文档，录音仍在保存；结束后可重新转写。";
+        this.state.realtimeNotice = "实时转写尚未全部写入会议文档。";
         this.emit();
       });
       this.emit();
@@ -917,6 +920,8 @@ class MeetingController {
       this.state.hasStore = false;
       this.state.hasFrames = false;
       this.state.error = "";
+      this.state.realtimeNotice = "";
+      this.state.realtimeConnected = false;
       this.hideFloat();
       this.archiving = false;
       this.emit();
@@ -934,6 +939,8 @@ class MeetingController {
       this.state.notice = "";
       this.systemNotice = "";
       this.state.savedAt = Date.now();
+      this.state.realtimeNotice = "";
+      this.state.realtimeConnected = false;
       this.state.lastSaved = result;
       if (!this.shuttingDown && meeting) {
         void meetingStore.readRecordings(meeting).then(({ recordings }) => {
