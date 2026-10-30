@@ -334,7 +334,7 @@ function mountMeetingTab(plugin, tab) {
       </div>
       <div class="meeting-header__spacer"></div>
       <div class="meeting-header__actions">
-        <button class="meeting-btn meeting-open-doc" data-action="open-doc">在思源文档中打开</button>
+        <button class="meeting-btn meeting-open-doc" data-action="open-doc">在思源中编辑</button>
         <button class="meeting-icon-btn" data-action="more" data-menu="true" aria-haspopup="menu" aria-label="更多操作" title="更多">${icon("iconMeetingMore")}</button>
       </div>
       <div class="meeting-controlbar">
@@ -468,6 +468,8 @@ function mountMeetingTab(plugin, tab) {
     devices: [],
     micDeviceId: "",
     recordingSettingsDialog: null,
+    hotwordsDialog: null,
+    hotwordsContainer: field("hotwords"),
     recordingPreparation: false,
     mode: plugin.controller.getPrefs().mode || "offline",
     protyle: null,
@@ -485,6 +487,7 @@ function mountMeetingTab(plugin, tab) {
   const cleanupFns = [];
   const onCleanup = (fn) => cleanupFns.push(fn);
   onCleanup(() => state.recordingSettingsDialog?.destroy());
+  onCleanup(() => state.hotwordsDialog?.destroy());
   // SiYuan calls custom-tab update after a sync merge or native doc reload.
   const refreshSyncedMeeting = debounce(async () => {
     if (state.destroyed || !state.meeting) return;
@@ -726,7 +729,7 @@ function mountMeetingTab(plugin, tab) {
     }
   });
   action("open-doc").addEventListener("click", () => {
-    void api.openDoc(plugin.app, docId).catch((error) => showMessage(error.message, 5000, "error"));
+    openCurrentDoc(state);
   });
   root.querySelectorAll(".meeting-view-switcher [data-view]").forEach((button) => {
     button.addEventListener("click", () => setMeetingView(state, button.dataset.view));
@@ -2636,7 +2639,7 @@ function renderFatal(state, error) {
 function openRecordingSettings(state) {
   state.recordingSettingsDialog?.destroy();
   const dialog = new Dialog({
-    title: "录音设置",
+    title: "录音设备",
     width: "420px",
     content: `<div class="b3-dialog__content meeting-recording-settings">
       <label>麦克风设备<select class="b3-select" data-field="mic" aria-label="麦克风设备"></select></label>
@@ -2671,40 +2674,66 @@ function openRecordingSettings(state) {
   void refreshDevices();
 }
 
+function openCurrentDoc(state) {
+  const view = resolveMeetingView(state);
+  if (view === "notes") {
+    void api.openDoc(state.plugin.app, state.docId).catch((error) => showMessage(error.message, 5000, "error"));
+  } else {
+    openChildDoc(state, view, view === "summary" ? state.summaryDocId : "");
+  }
+}
+
+function openMeetingHotwords(state) {
+  state.hotwordsDialog?.destroy();
+  const container = state.hotwordsContainer;
+  const home = container.parentElement;
+  const dialog = new Dialog({
+    title: "本场热词",
+    width: "400px",
+    content: '<div class="b3-dialog__content meeting-hotword-dialog"></div>',
+    destroyCallback: () => {
+      home.append(container);
+      container.querySelector("details").open = false;
+      state.hotwordsDialog = null;
+    },
+  });
+  state.hotwordsDialog = dialog;
+  dialog.element.querySelector(".meeting-hotword-dialog").append(container);
+  container.querySelector("details").open = true;
+  container.querySelector(".meeting-hotword__add").focus();
+}
+
 function openMoreMenu(state) {
   const button = state.root.querySelector('[data-action="more"]');
   const rect = button.getBoundingClientRect();
   const menu = new Menu("meeting-more");
   menu.addItem({
     icon: "iconFile",
-    label: "在思源文档中打开",
-    click: () => void api.openDoc(state.plugin.app, state.docId),
-  });
-  menu.addItem({
-    icon: "iconMeetingTranscript",
-    label: "打开转写文档",
-    click: () => openChildDoc(state, "transcript"),
-  });
-  menu.addItem({
-    icon: "iconMeetingSparkle",
-    label: "打开纪要文档",
-    click: () => openChildDoc(state, "summary"),
+    label: "在思源中编辑",
+    click: () => openCurrentDoc(state),
   });
   menu.addSeparator();
   menu.addItem({
     icon: "iconMeetingMic",
-    label: "录音设置",
+    label: "录音设备",
     disabled: state.root.classList.contains("is-active"),
     click: () => openRecordingSettings(state),
   });
+  if (state.root.clientWidth <= 560) menu.addItem({
+    icon: "iconMeetingSettings",
+    label: "本场热词",
+    disabled: !state.meeting?.isMeeting,
+    click: () => openMeetingHotwords(state),
+  });
+  menu.addSeparator();
   menu.addItem({
     icon: "iconMeetingRefresh",
-    label: "重新加载会议数据",
+    label: "刷新会议",
     click: () => state.tab.meetingRefresh(),
   });
   menu.addItem({
     icon: "iconMeetingSettings",
-    label: "会议设置",
+    label: "插件设置",
     click: () => openSettings(state.plugin),
   });
   menu.open({ x: Math.round(rect.right), y: Math.round(rect.bottom + 4) });
@@ -2781,7 +2810,7 @@ function createHotwordEditor(initial, service) {
 }
 
 function renderMeetingHotwords(state) {
-  const container = state.root.querySelector('[data-field="hotwords"]');
+  const container = state.hotwordsContainer;
   if (!container || !state.meeting?.isMeeting || state.hotwordsSaving) return;
   const prefs = state.controller.getPrefs();
   const service = prefs.transcriptionService === "tencent" ? "tencent" : "doubao";
@@ -2997,7 +3026,7 @@ function openSettings(plugin) {
       <button class="b3-button b3-button--cancel">取消</button>
       <button class="b3-button b3-button--text" data-action="save">保存</button>
     </div>`;
-  const dialog = new Dialog({ title: "会议录音设置", width: "800px", hideCloseIcon: true, content });
+  const dialog = new Dialog({ title: "会议录音 · 插件设置", width: "800px", hideCloseIcon: true, content });
   const element = dialog.element;
   const tabs = Array.from(element.querySelectorAll("[data-settings-tab]"));
   const selectCategory = (tab) => {

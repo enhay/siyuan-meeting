@@ -19,7 +19,7 @@ function isConfigured(config) {
 
 function requireConfig(config) {
   if (!isConfigured(config)) {
-    const message = "请先在会议设置中填写豆包 API Key";
+    const message = "请先在插件设置中填写豆包 API Key";
     throw Object.assign(new Error(message), { code: "INVALID_CONFIGURATION", userMessage: message });
   }
 }
@@ -38,7 +38,7 @@ function serviceError(code, requestId = "") {
   const messages = {
     45000001: "豆包无法处理这次转写，请稍后手动重试",
     45000002: "这次提交的录音没有内容，请检查录音后重试",
-    45000010: "豆包验证未通过，请检查会议设置中的 API Key",
+    45000010: "豆包验证未通过，请检查插件设置中的 API Key",
     45000030: "豆包录音文件标准版 2.0 尚未开通，请在火山引擎控制台开通后重试",
     45000151: "豆包无法读取这段录音，请检查录音能否正常播放后重试",
     45000292: "豆包转写额度不足，请补充额度后重试",

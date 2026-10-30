@@ -1,10 +1,10 @@
 "use strict";
 
-const { Dialog, Protyle, openMobileFileById, showMessage } = require("siyuan");
+const { Dialog, Menu, Protyle, openMobileFileById, showMessage } = require("siyuan");
 const api = require("./siyuan-api");
 const store = require("./meeting-store");
 const { openImport } = require("./audio-import");
-const { formatSeconds, defaultMeetingTitle, isAssetPath } = require("./util");
+const { formatSeconds, defaultMeetingTitle, isAssetPath, escapeHtml } = require("./util");
 
 function element(tag, text = "") {
   const node = document.createElement(tag);
@@ -36,22 +36,40 @@ function installMobile(plugin) {
       } });
     dialog = current;
     const root = dialog.element.querySelector(".meeting-mobile");
-    return { root, active: () => token === generation, onClose: (cleanup) => cleanups.push(cleanup) };
+    return { root, active: () => token === generation, onClose: (cleanup) => cleanups.push(cleanup),
+      setTitle: (title) => { current.element.querySelector(".b3-dialog__header").textContent = title; } };
   };
   const openDocument = (id) => {
     close();
     openMobileFileById(plugin.app, id);
   };
   async function detail(id) {
-    const { root, active, onClose } = shell("会议");
-    root.append(element("p", "正在读取会议…"));
-    const meeting = await store.getMeeting(id);
-    const [saved, transcript, summaries] = await Promise.all([
-      store.readRecordings(meeting), store.findChild(id, "transcript"), store.readSummaries(meeting),
-    ]);
-    if (!active()) return;
-    root.replaceChildren(element("h2", meeting.title));
+    const { root, active, onClose, setTitle } = shell("会议");
     root.classList.add("meeting-mobile--detail");
+    const toolbar = element("div");
+    toolbar.className = "meeting-mobile-toolbar";
+    const back = button("返回", list);
+    back.setAttribute("aria-label", "返回会议列表");
+    const edit = button("编辑", () => {
+      if (selected.docs.length === 1) return openDocument(selected.docs[0].id);
+      const menu = new Menu("meeting-mobile-edit");
+      for (const doc of selected.docs) menu.addItem({ label: escapeHtml(doc.title || selected.label), click: () => openDocument(doc.id) });
+      const rect = edit.getBoundingClientRect();
+      menu.open({ x: rect.right, y: rect.bottom });
+    });
+    edit.disabled = true;
+    edit.setAttribute("data-menu", "true");
+    const more = button("⋯", () => {
+      const menu = new Menu("meeting-mobile-more");
+      menu.addItem({ icon: "iconMeetingRefresh", label: "刷新会议", disabled: refreshing,
+        click: () => void refresh().catch(report) });
+      const rect = more.getBoundingClientRect();
+      menu.open({ x: rect.right, y: rect.bottom });
+    });
+    more.setAttribute("data-menu", "true");
+    more.setAttribute("aria-haspopup", "menu");
+    more.setAttribute("aria-label", "更多会议操作");
+    toolbar.append(back, edit, more);
     const nav = element("nav");
     nav.className = "meeting-mobile-tabs";
     nav.setAttribute("role", "tablist");
@@ -59,42 +77,62 @@ function installMobile(plugin) {
     const content = element("div");
     content.className = "meeting-mobile-content";
     const tabs = [
-      { key: "notes", label: "笔记", docs: [{ id: meeting.id, title: "笔记" }], empty: "" },
-      { key: "transcript", label: "转写", docs: transcript ? [transcript] : [], empty: "尚无转写，可在电脑端转写后同步查看。" },
-      { key: "summary", label: "纪要", docs: summaries, empty: "尚无纪要，可在电脑端生成后同步查看。" },
+      { key: "notes", label: "笔记", docs: [], empty: "" },
+      { key: "transcript", label: "转写", docs: [], empty: "尚无转写，可在电脑端转写后同步查看。" },
+      { key: "summary", label: "纪要", docs: [], empty: "尚无纪要，可在电脑端生成后同步查看。" },
     ];
-    const editors = [];
-    onClose(() => editors.forEach((editor) => editor.destroy()));
-    function selectTab(selected, focus = false) {
-      for (const tab of tabs) {
-        const selectedNow = tab === selected;
-        tab.button.setAttribute("aria-selected", String(selectedNow));
-        tab.button.tabIndex = selectedNow ? 0 : -1;
-        tab.panel.hidden = !selectedNow;
+    let selected = tabs[0], meeting = null, saved = { recordings: [] }, refreshing = false;
+    const readers = new Map();
+    onClose(() => readers.forEach(({ editor }) => editor.destroy()));
+    function syncTab(tab, reload = false) {
+      if (!tab.loaded) return;
+      const ids = tab.docs.map((doc) => doc.id).join(",");
+      if (tab.renderedIds === ids) {
+        if (reload) for (const doc of tab.docs) readers.get(doc.id).editor.reload(false);
+        return;
       }
-      if (focus) selected.button.focus();
-      if (!selected.loaded) {
-        selected.loaded = true;
-        for (const doc of selected.docs) {
-          if (selected.docs.length > 1) selected.panel.append(element("h3", doc.title));
-          const edit = button("在原生文档中编辑", () => openDocument(doc.id));
-          edit.className = "meeting-link meeting-mobile-edit";
+      const nodes = [];
+      for (const doc of tab.docs) {
+        if (tab.docs.length > 1) nodes.push(element("h3", doc.title));
+        let record = readers.get(doc.id);
+        if (!record) {
           const reader = element("div");
           reader.className = "meeting-mobile-reader";
-          selected.panel.append(edit, reader);
+          tab.panel.append(reader);
           const editor = new Protyle(plugin.app, reader, {
             blockId: doc.id, mode: "wysiwyg", action: ["cb-get-all"],
             render: { background: false, title: false, gutter: false, breadcrumb: false, scroll: true },
             after: (instance) => { if (active()) instance.disable(); },
           });
-          editors.push(editor);
-        }
-        if (!selected.docs.length) {
-          const hint = element("p", selected.empty);
-          hint.className = "meeting-import-hint";
-          selected.panel.append(hint);
-        }
+          record = { reader, editor };
+          readers.set(doc.id, record);
+        } else if (reload) record.editor.reload(false);
+        nodes.push(record.reader);
       }
+      if (!tab.docs.length) {
+        const hint = element("p", tab.empty);
+        hint.className = "meeting-import-hint";
+        nodes.push(hint);
+      }
+      tab.panel.replaceChildren(...nodes);
+      tab.renderedIds = ids;
+    }
+    function selectTab(tab, focus = false) {
+      selected = tab;
+      root.dataset.view = tab.key;
+      for (const item of tabs) {
+        const selectedNow = item === tab;
+        item.button.setAttribute("aria-selected", String(selectedNow));
+        item.button.tabIndex = selectedNow ? 0 : -1;
+        item.panel.hidden = !selectedNow;
+      }
+      edit.disabled = !tab.docs.length;
+      edit.setAttribute("aria-label", `在思源中编辑${tab.label}`);
+      edit.setAttribute("aria-haspopup", tab.docs.length > 1 ? "menu" : "false");
+      if (focus) tab.button.focus();
+      tab.loaded = true;
+      syncTab(tab);
+      for (const doc of tab.docs) readers.get(doc.id).editor.resize();
     }
     for (const tab of tabs) {
       tab.button = button(tab.label, () => selectTab(tab));
@@ -127,42 +165,86 @@ function installMobile(plugin) {
       event.stopPropagation();
       selectTab(target);
     }, true);
-    root.append(nav, content);
-    selectTab(tabs[0]);
     const recordings = element("details");
     recordings.className = "meeting-mobile-recordings";
-    recordings.open = true;
-    recordings.append(element("summary", `录音 · ${saved.recordings.length}`));
-    root.append(recordings);
-    const add = button("添加已有录音", () => {
-      importDialog = openImport(meeting, () => active() ? detail(id) : undefined);
+    const recordingCount = element("summary", "录音 · 0");
+    const recordingList = element("div");
+    const add = button("添加录音", () => {
+      importDialog = openImport(meeting, () => active() ? refresh() : undefined);
     });
-    add.disabled = ["recording", "paused"].includes(meeting.status);
-    const importHint = element("p", "M4A（含苹果录音）、MP3、WAV · 电脑端转写与生成纪要");
-    importHint.className = "meeting-import-hint";
-    recordings.append(add, importHint);
-    if (add.disabled) recordings.append(element("p", "这场会议仍在录音，请结束后再添加文件。"));
-    if (!saved.recordings.length) recordings.append(element("p", "还没有录音。"));
-    for (const recording of saved.recordings) {
-      const section = element("section");
-      section.append(element("h3", recording.originalName || `录音 ${recording.index}`), element("p", formatSeconds(recording.seconds)));
-      if (isAssetPath(recording.assetPath)) {
-        const audio = element("audio");
-        audio.controls = true;
-        audio.preload = "none";
-        audio.src = `/${recording.assetPath}`;
-        audio.setAttribute("aria-label", recording.originalName || `录音 ${recording.index}`);
-        audio.onerror = () => showMessage("录音暂时无法播放，请确认附件已同步；若当前设备不支持其编码，可在原录音设备回听。", 6000, "error");
-        audio.onplay = () => root.querySelectorAll("audio").forEach((other) => { if (other !== audio) other.pause(); });
-        section.append(audio);
-      } else section.append(element("p", "录音尚未归档。"));
-      recordings.append(section);
+    add.disabled = true;
+    recordings.append(recordingCount, add, recordingList);
+    const player = element("div");
+    player.className = "meeting-mobile-player";
+    player.hidden = true;
+    const playing = element("span");
+    const audio = element("audio");
+    audio.controls = true;
+    audio.preload = "none";
+    audio.onerror = () => showMessage("录音暂时无法播放，请确认附件已同步；若当前设备不支持其编码，可在原录音设备回听。", 6000, "error");
+    player.append(playing, audio);
+    function renderRecordings() {
+      recordingCount.textContent = `录音 · ${saved.recordings.length}`;
+      add.disabled = ["recording", "paused"].includes(meeting.status);
+      recordingList.replaceChildren();
+      if (add.disabled) recordingList.append(element("p", "这场会议仍在录音，请结束后再添加文件。"));
+      if (!saved.recordings.length) recordingList.append(element("p", "还没有录音。"));
+      for (const recording of saved.recordings) {
+        const name = recording.originalName || `录音 ${recording.index}`;
+        const choose = button("", async () => {
+          if (audio.dataset.recordingId !== recording.recordingId) {
+            audio.pause();
+            audio.src = `/${recording.assetPath}`;
+            audio.dataset.recordingId = recording.recordingId;
+            audio.setAttribute("aria-label", name);
+            audio.load();
+          }
+          playing.textContent = name;
+          player.hidden = false;
+          recordings.open = false;
+          for (const control of recordingList.querySelectorAll("button")) control.setAttribute("aria-pressed", String(control === choose));
+          await audio.play();
+        });
+        choose.className = "meeting-mobile-recording";
+        choose.disabled = !isAssetPath(recording.assetPath);
+        choose.setAttribute("aria-label", `播放${name}`);
+        choose.setAttribute("aria-pressed", String(audio.dataset.recordingId === recording.recordingId));
+        choose.append(element("span", name), element("small", `${formatSeconds(recording.seconds)}${choose.disabled ? " · 未归档" : ""}`));
+        recordingList.append(choose);
+      }
     }
-    const footer = element("footer");
-    footer.className = "meeting-mobile-footer";
-    footer.append(button("刷新会议", () => detail(id)), button("返回会议列表", list));
-    root.append(footer);
+    root.append(toolbar, nav, content, recordings, player);
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      root.setAttribute("aria-busy", "true");
+      try {
+        const next = await store.getMeeting(id);
+        const [nextSaved, transcript, summaries] = await Promise.all([
+          store.readRecordings(next), store.findChild(id, "transcript"), store.readSummaries(next),
+        ]);
+        if (!active()) return;
+        meeting = next;
+        saved = nextSaved;
+        setTitle(meeting.title);
+        tabs[0].docs = [{ id: meeting.id, title: "笔记" }];
+        tabs[1].docs = transcript ? [transcript] : [];
+        tabs[2].docs = summaries;
+        const docIds = new Set(tabs.flatMap((tab) => tab.docs.map((doc) => doc.id)));
+        for (const [docId, record] of readers) {
+          if (!docIds.has(docId)) { record.editor.destroy(); readers.delete(docId); }
+        }
+        for (const tab of tabs) syncTab(tab, true);
+        selectTab(selected);
+        renderRecordings();
+      } finally {
+        refreshing = false;
+        if (active()) root.setAttribute("aria-busy", "false");
+      }
+    }
+    await refresh();
   }
+
   function create() {
     const { root } = shell("新建会议");
     const titleLabel = element("label", "会议名称");
@@ -194,6 +276,7 @@ function installMobile(plugin) {
     search.placeholder = "搜索会议";
     search.setAttribute("aria-label", "搜索会议标题");
     const content = element("div", "正在读取会议…");
+    content.className = "meeting-mobile-list";
     root.append(button("新建会议", create), search, content);
     const meetings = await store.listMeetings(500);
     if (!active()) return;

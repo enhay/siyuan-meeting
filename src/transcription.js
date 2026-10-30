@@ -206,7 +206,7 @@ class TranscriptionManager {
       }
       if (!job) {
         if (queryOnly) return;
-        if (!this.isFileConfigured()) throw cloud.failure("请先在会议设置中配置转写服务和腾讯云 COS");
+        if (!this.isFileConfigured()) throw cloud.failure("请先在插件设置中配置转写服务和腾讯云 COS");
         const currentMeeting = await meetingStore.getMeeting(meeting.id);
         const service = this.service();
         const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting), service);
@@ -384,7 +384,7 @@ class TranscriptionManager {
   async afterRecording(meeting, recording) {
     if (this.closing || recording.interrupted) return;
     if (!this.isConfigured()) {
-      await this.setState(meeting, recording.recordingId, "incomplete", "尚未配置转写服务，请打开会议设置", { transcriptionIssue: "configuration-required" });
+      await this.setState(meeting, recording.recordingId, "incomplete", "尚未配置转写服务，请打开插件设置", { transcriptionIssue: "configuration-required" });
       return;
     }
     if (recording.realtimeEnabled) {

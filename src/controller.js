@@ -669,7 +669,7 @@ class MeetingController {
     isolated.webRequest.onHeadersReceived(doubaoFilter, (details, callback) => {
       if ([401, 403].includes(details.statusCode) && !capture.isDestroyed()) {
         capture.webContents.send(this.channel, { type: "realtime-rejected", recordingId: this.state.recordingId,
-          error: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查会议设置中的 API Key。" });
+          error: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。" });
       }
       callback({});
     });

@@ -14,7 +14,7 @@ function isConfigured(config) {
 
 function requireConfig(config) {
   if (!isConfigured(config)) {
-    const message = "请先在会议设置中完善腾讯云配置";
+    const message = "请先在插件设置中完善腾讯云配置";
     throw Object.assign(new Error(message), { code: "INVALID_CONFIGURATION", userMessage: message });
   }
 }
@@ -63,7 +63,7 @@ function signRealtimeUrl(config, { voiceId = crypto.randomUUID(), sampleRate = 1
 function serviceError(code, requestId = "") {
   const messages = {
     4001: "腾讯云无法处理这次转写，请检查录音后手动重试",
-    4002: "腾讯云验证未通过，请检查会议设置中的配置和电脑时间",
+    4002: "腾讯云验证未通过，请检查插件设置中的配置和电脑时间",
     4003: "腾讯云语音识别尚未开通，请在腾讯云控制台开通后重试",
     4004: "腾讯云转写额度已用完，请补充额度后重试",
     4005: "腾讯云账户已欠费，请充值后重试",

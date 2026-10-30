@@ -8,7 +8,7 @@ let SummaryTemplateStore;
 let ui;
 const meetingStore = require("./meeting-store");
 const api = require("./siyuan-api");
-const { formatDuration, formatDate, isBlockId } = require("./util");
+const { formatDuration, formatDate, isBlockId, escapeHtml } = require("./util");
 
 const TAB_MEETING = "meeting";
 const TAB_ALL = "meetings";
@@ -104,6 +104,8 @@ module.exports = class MeetingPlugin extends Plugin {
     const element = document.createElement("div");
     element.className = "toolbar__item ariaLabel meeting-topbar";
     element.id = `plugin_${encodeURIComponent(this.name)}_meeting`;
+    element.setAttribute("data-menu", "true");
+    element.setAttribute("aria-haspopup", "menu");
     element.setAttribute("aria-label", "会议录音");
     element.setAttribute("title", "会议录音");
     element.dataset.state = "idle";
@@ -244,13 +246,8 @@ module.exports = class MeetingPlugin extends Plugin {
   }
 
   async openMenu(target) {
-    let recent = [];
-    try {
-      recent = await meetingStore.listMeetings(8);
-      this.recentMeetings = recent;
-    } catch {
-      recent = this.recentMeetings || [];
-    }
+    const recent = this.recentMeetings || [];
+    void meetingStore.listMeetings(8).then((items) => { this.recentMeetings = items; }).catch(() => {});
     const snapshot = this.controller.snapshot();
     const menu = new Menu("meeting-topbar-menu");
     const active = snapshot.meeting;
@@ -264,17 +261,17 @@ module.exports = class MeetingPlugin extends Plugin {
             ? "正在保存"
             : phase === "error"
               ? "需要处理"
-              : "录音中";
+              : phase === "preparing" ? "正在准备" : "录音中";
       menu.addItem({
         icon: "iconMeetingMic",
-        label: `返回当前会议 · ${formatDuration(snapshot.elapsedMs)}（${status}）`,
+        label: `${escapeHtml(active.title)} · ${status} · ${formatDuration(snapshot.elapsedMs)}`,
         click: () => this.openMeetingTab(active.id, active.title),
       });
       menu.addSeparator();
     } else if (active) {
       menu.addItem({
         icon: "iconMeetingMic",
-        label: `打开当前会议 · ${active.title}`,
+        label: `打开当前会议 · ${escapeHtml(active.title)}`,
         click: () => this.openMeetingTab(active.id, active.title),
       });
       menu.addSeparator();
@@ -290,18 +287,17 @@ module.exports = class MeetingPlugin extends Plugin {
       },
     });
 
-    if (recent.length) {
-      menu.addItem({
-        icon: "iconMeetingCalendar",
-        label: "最近会议",
-        submenu: recent.map((item) => {
-          const when = item.firstRecordedAt || item.startedAt || item.created;
-          return {
-            label: `${item.title}${when ? ` · ${formatDate(when)}` : ""}`,
-            click: () => this.openMeetingTab(item.id, item.title),
-          };
-        }),
-      });
+    const visible = recent.filter((item) => item.id !== active?.id).slice(0, 3);
+    if (visible.length) {
+      menu.addSeparator();
+      for (const item of visible) {
+        const when = item.firstRecordedAt || item.startedAt || item.created;
+        menu.addItem({
+          icon: "iconMeetingCalendar",
+          label: `${escapeHtml(item.title)}${when ? ` · ${formatDate(when)}` : ""}`,
+          click: () => this.openMeetingTab(item.id, item.title),
+        });
+      }
     }
     menu.addItem({
       icon: "iconSearch",
@@ -311,7 +307,7 @@ module.exports = class MeetingPlugin extends Plugin {
     menu.addSeparator();
     menu.addItem({
       icon: "iconSettings",
-      label: "设置",
+      label: "插件设置",
       click: () => ui.openSettings(this),
     });
     const rect = target.getBoundingClientRect();
