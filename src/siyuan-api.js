@@ -259,7 +259,7 @@ async function getBlockInfo(id) {
 async function writeSecrets(entries) {
   const updates = entries
     .map((entry) => ({ name: entry.name, value: String(entry.value || "").trim() }))
-    .filter((entry) => entry.name && entry.value);
+    .filter((entry) => entry.name);
   if (!updates.length) return;
   const names = new Set(updates.map((entry) => entry.name));
   const current = window.siyuan?.config?.secrets?.items || [];
@@ -272,7 +272,8 @@ async function writeSecrets(entries) {
         ? { allowedHosts: item.allowedHosts }
         : {}),
     }));
-  next.push(...updates);
+  // An empty value deletes the secret.
+  next.push(...updates.filter((entry) => entry.value));
   const data = await post("/api/setting/setSecrets", { items: next });
   window.siyuan.config.secrets = data || { items: next };
 }

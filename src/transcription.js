@@ -421,4 +421,4 @@ class TranscriptionManager {
   }
 }
 
-module.exports = { TranscriptionManager };
+module.exports = { TranscriptionManager, secret };

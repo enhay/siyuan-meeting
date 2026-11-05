@@ -5118,7 +5118,7 @@ async function getBlockInfo(id) {
 async function writeSecrets(entries) {
   const updates = entries
     .map((entry) => ({ name: entry.name, value: String(entry.value || "").trim() }))
-    .filter((entry) => entry.name && entry.value);
+    .filter((entry) => entry.name);
   if (!updates.length) return;
   const names = new Set(updates.map((entry) => entry.name));
   const current = window.siyuan?.config?.secrets?.items || [];
@@ -5131,7 +5131,8 @@ async function writeSecrets(entries) {
         ? { allowedHosts: item.allowedHosts }
         : {}),
     }));
-  next.push(...updates);
+  // An empty value deletes the secret.
+  next.push(...updates.filter((entry) => entry.value));
   const data = await post("/api/setting/setSecrets", { items: next });
   window.siyuan.config.secrets = data || { items: next };
 }
@@ -6066,7 +6067,7 @@ class TranscriptionManager {
   }
 }
 
-module.exports = { TranscriptionManager };
+module.exports = { TranscriptionManager, secret };
 
   },
   "src/ui.js": function (module, exports, require) {
@@ -6081,6 +6082,7 @@ const { parseHotwords, effectiveHotwords, validateHotwords } = require("./hotwor
 const prompts = require("./prompts");
 const { createTemplatePicker, createTemplateManager, openTemplateManager } = require("./template-ui");
 const ai = require("./ai");
+const { secret } = require("./transcription");
 const { findTranscriptMatches, playbackSegments } = require("./transcript-view");
 const {
   formatDuration,
@@ -8997,9 +8999,12 @@ function openSettings(plugin) {
   const prefs = plugin.controller.getPrefs();
   const notebooks = api.notebooks();
   const service = plugin.transcription.service();
-  const hasApiKey = Boolean(plugin.getSecret?.("meeting.doubao.apiKey"));
-  const hasSecretId = Boolean(plugin.getSecret?.("meeting.tencent.secretId"));
-  const hasSecretKey = Boolean(plugin.getSecret?.("meeting.tencent.secretKey"));
+  const secretFields = [
+    ["apiKey", "meeting.doubao.apiKey"],
+    ["secretId", "meeting.tencent.secretId"],
+    ["secretKey", "meeting.tencent.secretKey"],
+  ];
+  const savedSecrets = Object.fromEntries(secretFields.map(([field, name]) => [field, secret(plugin, name)]));
   const categories = [
     ["recording", "会议与录音"],
     ["transcription", "语音转写"],
@@ -9037,7 +9042,7 @@ function openSettings(plugin) {
       </section>
       <section ${panel("transcription")}>
         <h3>转写</h3>
-        <p class="meeting-settings__hint">密钥仅保存在本机。转写时会将录音发送给你选择的服务；密钥留空表示不修改。</p>
+        <p class="meeting-settings__hint">密钥仅保存在本机。转写时会将录音发送给你选择的服务。</p>
         <label class="meeting-settings__row"><span>转写服务</span>
           <select class="b3-select" name="service">
             <option value="doubao"${service === "doubao" ? " selected" : ""}>豆包</option>
@@ -9046,7 +9051,7 @@ function openSettings(plugin) {
         </label>
         <div class="meeting-settings__group" data-service="doubao"${service === "doubao" ? "" : " hidden"}>
           <label class="meeting-settings__row"><span>API Key</span>
-            <input class="b3-text-field" type="password" name="apiKey" placeholder="${hasApiKey ? "已保存，留空不修改" : "填写 API Key"}" autocomplete="off">
+            <input class="b3-text-field" name="apiKey" value="${escapeHtml(savedSecrets.apiKey)}" placeholder="填写 API Key" autocomplete="off" autocapitalize="off" spellcheck="false">
           </label>
           <p class="meeting-settings__hint">需开通豆包流式语音识别 2.0 和录音文件识别标准版 2.0。</p>
         </div>
@@ -9075,10 +9080,10 @@ function openSettings(plugin) {
         <h3>腾讯云与 COS 临时录音</h3>
         <p class="meeting-settings__hint">COS 与腾讯语音共用以下密钥，只需填写一次。两家会后识别均使用私有 COS，密钥需具备指定桶临时目录的上传、下载和删除权限。</p>
           <label class="meeting-settings__row"><span>SecretId</span>
-            <input class="b3-text-field" type="password" name="secretId" placeholder="${hasSecretId ? "已保存，留空不修改" : "填写 SecretId"}" autocomplete="off">
+            <input class="b3-text-field" name="secretId" value="${escapeHtml(savedSecrets.secretId)}" placeholder="填写 SecretId" autocomplete="off" autocapitalize="off" spellcheck="false">
           </label>
           <label class="meeting-settings__row"><span>SecretKey</span>
-            <input class="b3-text-field" type="password" name="secretKey" placeholder="${hasSecretKey ? "已保存，留空不修改" : "填写 SecretKey"}" autocomplete="off">
+            <input class="b3-text-field" name="secretKey" value="${escapeHtml(savedSecrets.secretKey)}" placeholder="填写 SecretKey" autocomplete="off" autocapitalize="off" spellcheck="false">
           </label>
         <label class="meeting-settings__row"><span>COS 存储桶地址</span>
           <input class="b3-text-field" name="cosEndpoint" value="${escapeHtml(prefs.cosEndpoint || "")}" placeholder="https://meeting-1250000000.cos.ap-shanghai.myqcloud.com">
@@ -9165,13 +9170,9 @@ function openSettings(plugin) {
     try {
       const hotwords = hotwordEditor.read();
       if (value("cosEndpoint").trim()) parseCosEndpoint(value("cosEndpoint"));
-      const secretId = value("secretId").trim();
-      const secretKey = value("secretKey").trim();
-      await api.writeSecrets([
-        { name: "meeting.doubao.apiKey", value: value("apiKey").trim() },
-        { name: "meeting.tencent.secretId", value: secretId },
-        { name: "meeting.tencent.secretKey", value: secretKey },
-      ]);
+      await api.writeSecrets(secretFields
+        .filter(([field]) => value(field).trim() !== savedSecrets[field])
+        .map(([field, name]) => ({ name, value: value(field) })));
       plugin.controller.setPrefs({
         hotwords,
         notebookId: value("notebook"),
