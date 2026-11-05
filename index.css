@@ -793,15 +793,6 @@
 .meeting-settings__nav button:focus-visible { outline: 2px solid var(--b3-theme-primary); outline-offset: -2px; }
 .meeting-settings__content { min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 24px; }
 .meeting-settings [role="tabpanel"][hidden] { display: none; }
-@media (max-width: 600px) {
-  .meeting-settings { grid-template-columns: 116px minmax(0, 1fr); }
-  .meeting-settings__nav { padding: 12px 6px; }
-  .meeting-settings__nav button { padding: 10px 8px; font-size: 12px; }
-  .meeting-settings__content { padding: 16px 12px; }
-  .meeting-settings__row { flex-wrap: wrap; }
-  .meeting-settings__row > .b3-text-field,
-  .meeting-settings__row > .b3-select { flex-basis: 100%; }
-}
 .meeting-settings section { display: flex; flex-direction: column; gap: 9px; }
 .meeting-settings h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
 .meeting-settings__group { display: flex; flex-direction: column; gap: 9px; }
@@ -816,6 +807,18 @@
 .meeting-settings .meeting-template-manager { max-height: none; overflow: visible; margin-top: 12px; }
 .meeting-settings__hint .meeting-link { margin-left: 4px; padding: 0; font-size: inherit; }
 .meeting-settings__actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Comes after the base settings rules: same specificity, so order decides. */
+@media (max-width: 600px) {
+  .meeting-settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .meeting-settings__nav { flex-direction: row; gap: 4px; padding: 8px 12px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--b3-border-color); }
+  .meeting-settings__nav button { flex: 1 0 auto; min-height: 36px; padding: 6px 10px; font-size: 13px; text-align: center; white-space: nowrap; }
+  .meeting-settings__content { padding: 16px 12px; }
+  .meeting-settings__row { flex-wrap: wrap; }
+  .meeting-settings__row > span:first-child { flex: 0 1 auto; width: auto; }
+  .meeting-settings__row > .b3-text-field,
+  .meeting-settings__row > .b3-select { flex-basis: 100%; }
+  .meeting-settings__row > input[type="checkbox"] { margin-left: auto; }
+}
 
 /* ---- top bar ------------------------------------------------------------ */
 .meeting-topbar { position: relative; display: flex; align-items: center; justify-content: center; min-width: 28px; min-height: 28px; }

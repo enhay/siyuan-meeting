@@ -9119,8 +9119,8 @@ function openSettings(plugin) {
     tab.onkeydown = (event) => {
       const index = tabs.indexOf(tab);
       let next;
-      if (event.key === "ArrowDown") next = (index + 1) % tabs.length;
-      else if (event.key === "ArrowUp") next = (index + tabs.length - 1) % tabs.length;
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
       else if (event.key === "Home") next = 0;
       else if (event.key === "End") next = tabs.length - 1;
       else return;
