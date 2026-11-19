@@ -401,7 +401,7 @@ async function readRecordings(meeting) {
   return { transcriptId: transcript.id, recordings };
 }
 
-async function deleteRecording(meeting, recordingId) {
+async function deleteRecording(meeting, recordingId, { deleteTranscript = false } = {}) {
   const { recordings } = await readRecordings(meeting);
   const recording = recordings.find((item) => item.recordingId === recordingId);
   if (!recording || !recording.assetPath || recording.deleted) throw new Error("录音不存在或已经删除");
@@ -413,9 +413,22 @@ async function deleteRecording(meeting, recordingId) {
   const relative = path.relative(dataDir, absolute);
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("录音附件位置无效，未删除录音");
   const attrs = await api.getBlockAttrs(recording.blockId);
-  await api.post("/api/file/removeFile", { path: `/data/${relative.split(path.sep).join("/")}` });
-  await api.post("/api/block/updateBlock", { id: recording.blockId, dataType: "markdown", data: "录音已删除，转写文字保留。" });
-  await api.setBlockAttrs(recording.blockId, { ...attrs, [ATTR.recordingAsset]: "", [ATTR.recordingDeleted]: "1" });
+  if (deleteTranscript) {
+    const blocks = await transcriptBlocks(meeting, recordingId);
+    await api.deleteBlocks(blocks.map((block) => block.id));
+  }
+  try {
+    await api.post("/api/file/removeFile", { path: `/data/${relative.split(path.sep).join("/")}` });
+  } catch (error) {
+    if (deleteTranscript) throw new Error("转写文字已删除，但录音附件未能删除；请重试删除录音");
+    throw error;
+  }
+  try {
+    await api.post("/api/block/updateBlock", { id: recording.blockId, dataType: "markdown", data: deleteTranscript ? "录音及转写已删除。" : "录音已删除，转写文字保留。" });
+    await api.setBlockAttrs(recording.blockId, { ...attrs, [ATTR.recordingAsset]: "", [ATTR.recordingDeleted]: "1" });
+  } catch {
+    throw new Error("录音附件已删除，但会议中的录音状态未能更新；请重新打开会议检查");
+  }
 }
 
 async function readTranscript(meeting) {

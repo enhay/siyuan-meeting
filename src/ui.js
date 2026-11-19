@@ -289,7 +289,7 @@ function safeMarkdown(markdown) {
   return out.join("\n");
 }
 
-function confirmDialog(title, message, confirmLabel) {
+function confirmDialog(title, message, confirmLabel, { option = "" } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     const dialog = new Dialog({
@@ -303,6 +303,7 @@ function confirmDialog(title, message, confirmLabel) {
       },
       content: `<div class="b3-dialog__content meeting-confirm">
         <p>${escapeHtml(message)}</p>
+        ${option ? `<label><input type="checkbox" class="meeting-confirm__option"> ${escapeHtml(option)}</label>` : ""}
         <div class="meeting-confirm__actions">
           <button class="b3-button b3-button--cancel">取消</button>
           <button class="b3-button meeting-confirm__ok">${escapeHtml(confirmLabel)}</button>
@@ -316,7 +317,7 @@ function confirmDialog(title, message, confirmLabel) {
       dialog.destroy();
     };
     dialog.element.querySelector(".b3-button--cancel").onclick = () => finish(false);
-    dialog.element.querySelector(".meeting-confirm__ok").onclick = () => finish(true);
+    dialog.element.querySelector(".meeting-confirm__ok").onclick = () => finish(option ? { checked: dialog.element.querySelector(".meeting-confirm__option").checked } : true);
     dialog.element.querySelector(".b3-dialog__close")?.addEventListener("click", () => finish(false));
   });
 }
@@ -1282,11 +1283,12 @@ async function refreshRecordings(state) {
   }
   state.recordings = recordings;
   state.meeting.segments = recordings.length;
+  const available = recordings.filter((item) => !item.deleted);
   if (
     !state.selectedRecordingId ||
-    !recordings.some((item) => item.recordingId === state.selectedRecordingId)
+    !available.some((item) => item.recordingId === state.selectedRecordingId)
   ) {
-    state.selectedRecordingId = recordings[recordings.length - 1]?.recordingId || "";
+    state.selectedRecordingId = available[available.length - 1]?.recordingId || "";
   }
   const section = state.root.querySelector('[data-section="recordings"]');
   if (section && !isLiveTranscript(state) && !state.transcriptEditing) renderRecordings(state, section);
@@ -1395,14 +1397,15 @@ function renderRecordings(state, section = state.root.querySelector('[data-secti
   playerSection?.replaceChildren();
   section.replaceChildren();
 
-  if (!state.recordings.length) {
+  const available = state.recordings.filter((recording) => !recording.deleted);
+  if (!available.length) {
     // The transcript empty state below speaks for an empty meeting.
     state.player = null;
     return;
   }
 
   const list = h("div", "meeting-segments");
-  for (const recording of state.recordings) {
+  for (const recording of available) {
     list.append(segmentCard(state, recording));
   }
   section.append(list);
@@ -1486,9 +1489,10 @@ function segmentCard(state, recording) {
   if (recording.assetPath && !recording.deleted) {
     const remove = h("button", "meeting-link", "删除录音");
     remove.disabled = running || Boolean(taskPending) || (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy());
-    remove.title = remove.disabled ? "请先完成录音和转写任务" : "删除录音文件，保留转写文字";
+    remove.title = remove.disabled ? "请先完成录音和转写任务" : "删除录音，可选择同时删除转写文字";
     remove.onclick = async () => {
-      if (!await confirmDialog("删除录音", "删除这段录音及其附件，已有转写文字会保留。删除后无法回听。", "删除录音")) return;
+      const choice = await confirmDialog("删除录音", "删除这段录音及其附件后无法回听。未勾选时保留已有转写文字。", "删除录音", { option: "同时删除这段录音的转写文字" });
+      if (!choice) return;
       if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
           (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
         showMessage("请先完成录音和转写任务", 6000, "error");
@@ -1496,10 +1500,10 @@ function segmentCard(state, recording) {
       }
       remove.disabled = true;
       try {
-        await meetingStore.deleteRecording(state.meeting, recording.recordingId);
+        await meetingStore.deleteRecording(state.meeting, recording.recordingId, { deleteTranscript: choice.checked });
         await refreshRecordings(state);
         await refreshTranscript(state);
-        showMessage("录音已删除，转写文字已保留");
+        showMessage(choice.checked ? "录音及转写文字已删除" : "录音已删除，转写文字已保留");
       } catch (error) { remove.disabled = false; showMessage(error.message, 6000, "error"); }
     };
     actions.append(remove);

@@ -55,6 +55,28 @@ test("deleting a recording removes its unshared attachment while retaining trans
   assert.equal(attrs[meetingStore.ATTR.recordingDeleted], "1");
 });
 
+test("deleting a recording with its transcript removes only that recording's transcript blocks", async (t) => {
+  const api = require("../src/siyuan-api");
+  const attrs = { [meetingStore.ATTR.recordingId]: "recording", [meetingStore.ATTR.recordingAsset]: "assets/audio.wav" };
+  const previousWindow = globalThis.window;
+  globalThis.window = { siyuan: { config: { system: { dataDir: "/workspace/data" } } } };
+  t.after(() => { globalThis.window = previousWindow; });
+  t.mock.method(api, "listChildDocs", async () => [{ id: "transcript" }]);
+  t.mock.method(api, "listBlocksWithAttr", async (_id, attr) => attr === meetingStore.ATTR.recordingId
+    ? [{ id: "audio-block", attrs }]
+    : [{ id: "own-text", attrs: { [meetingStore.ATTR.transcriptRecording]: "recording" } },
+      { id: "other-text", attrs: { [meetingStore.ATTR.transcriptRecording]: "other" } }]);
+  t.mock.method(api, "sql", async () => [{ block_id: "audio-block" }]);
+  t.mock.method(api, "resolveAssetPath", async () => "/workspace/data/assets/audio.wav");
+  t.mock.method(api, "getBlockAttrs", async () => ({ ...attrs }));
+  t.mock.method(api, "setBlockAttrs", async () => {});
+  t.mock.method(api, "post", async () => {});
+  let deleted;
+  t.mock.method(api, "deleteBlocks", async (ids) => { deleted = ids; });
+  await meetingStore.deleteRecording({ id: "meeting" }, "recording", { deleteTranscript: true });
+  assert.deepEqual(deleted, ["own-text"]);
+});
+
 // Protect meeting-only vocabulary when metadata serialization changes.
 test("meeting hotword choices survive reopening without changing unrelated attributes", async (t) => {
   const api = require("../src/siyuan-api");
