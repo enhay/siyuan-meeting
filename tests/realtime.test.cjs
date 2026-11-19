@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const { RealtimeTranscriber } = require("../capture/realtime.cjs");
 
 test("realtime connection reports follow service acknowledgement and recovery clears the interruption", async (t) => {
-  const sockets = [], reports = [];
+  const sockets = [], reports = [], diagnostics = [];
   class Socket {
     constructor() { this.readyState = 1; this.bufferedAmount = 0; sockets.push(this); }
     send() {}
@@ -12,7 +12,7 @@ test("realtime connection reports follow service acknowledgement and recovery cl
   }
   const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1,
     enabled: true, configured: true, requestUrl: async () => "wss://synthetic",
-    WebSocket: Socket, emit: report => reports.push(report) });
+    WebSocket: Socket, emit: report => reports.push(report), diagnostic: event => diagnostics.push(event) });
   t.after(() => realtime.abort());
   realtime.report();
   assert.equal(reports.at(-1).connected, false);
@@ -22,6 +22,7 @@ test("realtime connection reports follow service acknowledgement and recovery cl
   sockets[0].onmessage({ data: JSON.stringify({ code: 0 }) });
   assert.equal(reports.at(-1).connected, true);
   sockets[0].onerror();
+  assert.deepEqual(diagnostics.slice(0, 2), [{ event: "connected" }, { event: "socket-error", ready: true }]);
   assert.equal(reports.at(-1).connected, false);
   assert.notEqual(reports.at(-1).error, "");
   const afterRetry = Date.now() + 2000;

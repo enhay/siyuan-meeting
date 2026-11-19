@@ -279,6 +279,7 @@ async function connect() {
       engine: options.realtime?.engine, requestUrl: requestRealtimeUrl, emit: realtimeUpdate,
       corpus: options.realtime?.corpus,
       caption: (caption) => send({ type: "realtime-caption", recordingId: store?.recordingId, ...caption }),
+      diagnostic: (diagnostic) => send({ type: "realtime-diagnostic", recordingId: store?.recordingId, ...diagnostic }),
     });
     realtime.report();
     store.save();

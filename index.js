@@ -49,7 +49,7 @@ const PROTOCOLS = {
       const code = Number(data.code);
       if (code !== 0) {
         const account = Object.hasOwn(TENCENT_ACCOUNT_ERRORS, code);
-        return [{ error: !account ? TEMPORARY_ERROR
+        return [{ serviceCode: code, error: !account ? TEMPORARY_ERROR
           : channel.owner.engine === "large" && code !== 4002 ? LARGE_ENGINE_HINT : TENCENT_ACCOUNT_ERRORS[code], account }];
       }
       const events = [{ ack: true }];
@@ -95,7 +95,7 @@ const PROTOCOLS = {
       if (type === 15) {
         const code = buffer.readUInt32BE(4);
         const account = String(code).startsWith("45");
-        return [{ error: DOUBAO_ACCOUNT_ERRORS[code]
+        return [{ serviceCode: code, error: DOUBAO_ACCOUNT_ERRORS[code]
           || (account ? "豆包无法处理实时转写请求，实时转写没有进行；录音仍在保存，结束后可以补齐转写。" : TEMPORARY_ERROR), account }];
       }
       if (type !== 9) throw new Error("unexpected frame");
@@ -166,7 +166,10 @@ class RealtimeChannel {
       this.owner.gap(first.startMs, first.endMs, this.channel);
       dropped = true;
     }
-    if (dropped && this.base !== null) this.disconnect();
+    if (dropped && this.base !== null) {
+      this.owner.diagnostic({ event: "buffer-overflow" });
+      this.disconnect();
+    }
     void this.tick();
   }
 
@@ -185,7 +188,10 @@ class RealtimeChannel {
       this.sessionSpoke = false;
       socket.onopen = () => {
         if (this.socket !== socket) return;
-        try { this.owner.protocol.open(socket, this); } catch { this.disconnect(); }
+        try { this.owner.protocol.open(socket, this); } catch {
+          this.owner.diagnostic({ event: "protocol-open-failed" });
+          this.disconnect();
+        }
       };
       socket.onmessage = (event) => {
         if (this.socket !== socket) return;
@@ -193,6 +199,7 @@ class RealtimeChannel {
           for (const item of this.owner.protocol.parse(event.data, this)) {
             if (this.socket !== socket) return;
             if (item.error) {
+              this.owner.diagnostic({ event: "service-error", serviceCode: item.serviceCode });
               this.rejected = item.account;
               this.disconnect();
               this.owner.notice(item.error);
@@ -201,6 +208,7 @@ class RealtimeChannel {
             if (item.ack && !this.ready) {
               this.ready = true;
               this.sessions++;
+              this.owner.diagnostic({ event: "connected" });
               if (this.owner.connections.every((connection) => connection === this || connection.ready)) {
                 this.owner.error = "";
                 this.owner.report();
@@ -213,6 +221,7 @@ class RealtimeChannel {
             if (item.final && this.base !== null) {
               const { start, end, text, speaker } = item.final;
               if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || end > this.sentEnd - this.base + 1000) {
+                this.owner.diagnostic({ event: "invalid-timestamp" });
                 this.disconnect();
                 return;
               }
@@ -244,17 +253,20 @@ class RealtimeChannel {
             }
           }
         } catch {
+          this.owner.diagnostic({ event: "invalid-response" });
           this.disconnect();
           this.owner.notice("实时转写返回内容无法读取。");
         }
       };
       socket.onerror = () => {
         if (this.socket !== socket) return;
+        this.owner.diagnostic({ event: "socket-error", ready: this.ready });
         this.disconnect();
         this.owner.notice("实时转写连接中断。");
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (this.socket === socket) {
+          this.owner.diagnostic({ event: "socket-close", ready: this.ready, closeCode: event.code, clean: event.wasClean });
           this.disconnect();
           this.owner.notice("实时转写连接中断。");
         }
@@ -263,11 +275,13 @@ class RealtimeChannel {
       // the bounded audio queue forever.
       this.handshakeTimer = setTimeout(() => {
         if (this.socket === socket && !this.ready) {
+          this.owner.diagnostic({ event: "handshake-timeout" });
           this.disconnect();
           this.owner.notice("实时转写连接未能建立。");
         }
       }, BUFFER_MS);
     } catch {
+      this.owner.diagnostic({ event: "connection-setup-failed" });
       this.owner.notice("实时转写连接失败。");
       this.retryAt = Date.now() + 1000;
     } finally {
@@ -314,6 +328,7 @@ class RealtimeChannel {
       this.sentEnd = packet.endMs;
       this.nextSendAt = Date.now() + packet.endMs - packet.startMs;
     } catch {
+      this.owner.diagnostic({ event: "audio-send-failed" });
       this.queue.unshift(packet);
       this.disconnect();
     }
@@ -368,10 +383,11 @@ class RealtimeChannel {
 }
 
 class RealtimeTranscriber {
-  constructor({ service, sampleRate, channels, enabled, configured, engine = "large", corpus, requestUrl, emit, caption = () => {},
+  constructor({ service, sampleRate, channels, enabled, configured, engine = "large", corpus, requestUrl, emit, caption = () => {}, diagnostic = () => {},
     WebSocket: Socket = globalThis.WebSocket }) {
     if (!Object.hasOwn(PROTOCOLS, service)) throw new Error("unknown transcription service");
     this.protocol = PROTOCOLS[service];
+    this.diagnostic = diagnostic;
     this.sampleRate = sampleRate;
     this.sourceChannels = channels;
     this.channels = 1;
@@ -1520,6 +1536,28 @@ class MeetingController {
     }
   }
 
+  recordRealtimeDiagnostic(details) {
+    const events = ["connected", "service-error", "socket-error", "socket-close", "invalid-response", "invalid-timestamp", "handshake-timeout", "connection-setup-failed", "protocol-open-failed", "audio-send-failed", "buffer-overflow", "http-response", "network-error"];
+    if (!events.includes(details.event)) return;
+    const diagnostic = {
+      at: new Date().toISOString(), meetingId: this.state.meeting?.id || "", recordingId: this.state.recordingId || "",
+      service: this.state.realtimeService, event: details.event,
+      ready: typeof details.ready === "boolean" ? details.ready : null,
+      closeCode: Number.isInteger(details.closeCode) ? details.closeCode : null,
+      clean: typeof details.clean === "boolean" ? details.clean : null,
+      serviceCode: Number.isInteger(details.serviceCode) ? details.serviceCode : null,
+      httpStatus: Number.isInteger(details.httpStatus) ? details.httpStatus : null,
+      networkError: /^net::ERR_[A-Z_]+$/.test(details.networkError || "") ? details.networkError : "",
+      requestId: /^[a-f0-9-]{16,64}$/i.test(details.requestId || "") ? details.requestId : "",
+    };
+    try {
+      fs.mkdirSync(this.storageRoot, { recursive: true, mode: 0o700 });
+      fs.appendFileSync(path.join(this.storageRoot, "realtime-diagnostics.jsonl"), `${JSON.stringify(diagnostic)}\n`, { mode: 0o600 });
+    } catch {
+      console.warn("[siyuan-meeting] realtime diagnostic could not be saved");
+    }
+  }
+
   constructor(plugin) {
     this.plugin = plugin;
     this.events = new EventEmitter();
@@ -2082,11 +2120,17 @@ class MeetingController {
     // A refused key closes the handshake without a message the capture window
     // can read, so it would otherwise reconnect for the whole segment.
     isolated.webRequest.onHeadersReceived(doubaoFilter, (details, callback) => {
+      const headers = details.responseHeaders || {};
+      const logId = Object.entries(headers).find(([name]) => name.toLowerCase() === "x-tt-logid")?.[1]?.[0] || "";
+      this.recordRealtimeDiagnostic({ event: "http-response", httpStatus: details.statusCode, requestId: logId });
       if ([401, 403].includes(details.statusCode) && !capture.isDestroyed()) {
         capture.webContents.send(this.channel, { type: "realtime-rejected", recordingId: this.state.recordingId,
           error: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。" });
       }
       callback({});
+    });
+    isolated.webRequest.onErrorOccurred(doubaoFilter, (details) => {
+      this.recordRealtimeDiagnostic({ event: "network-error", networkError: details.error });
     });
     isolated.setDisplayMediaRequestHandler(async (request, callback) => {
       try {
@@ -2212,6 +2256,10 @@ class MeetingController {
         channel: message.channel, label: String(message.label || ""),
         text: String(message.text || ""), final: Boolean(message.final),
       } });
+      return;
+    }
+    if (message.type === "realtime-diagnostic") {
+      if (message.recordingId === this.state.recordingId) this.recordRealtimeDiagnostic(message);
       return;
     }
     if (message.type === "realtime") {

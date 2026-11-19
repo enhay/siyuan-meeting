@@ -105,6 +105,28 @@ class MeetingController {
     }
   }
 
+  recordRealtimeDiagnostic(details) {
+    const events = ["connected", "service-error", "socket-error", "socket-close", "invalid-response", "invalid-timestamp", "handshake-timeout", "connection-setup-failed", "protocol-open-failed", "audio-send-failed", "buffer-overflow", "http-response", "network-error"];
+    if (!events.includes(details.event)) return;
+    const diagnostic = {
+      at: new Date().toISOString(), meetingId: this.state.meeting?.id || "", recordingId: this.state.recordingId || "",
+      service: this.state.realtimeService, event: details.event,
+      ready: typeof details.ready === "boolean" ? details.ready : null,
+      closeCode: Number.isInteger(details.closeCode) ? details.closeCode : null,
+      clean: typeof details.clean === "boolean" ? details.clean : null,
+      serviceCode: Number.isInteger(details.serviceCode) ? details.serviceCode : null,
+      httpStatus: Number.isInteger(details.httpStatus) ? details.httpStatus : null,
+      networkError: /^net::ERR_[A-Z_]+$/.test(details.networkError || "") ? details.networkError : "",
+      requestId: /^[a-f0-9-]{16,64}$/i.test(details.requestId || "") ? details.requestId : "",
+    };
+    try {
+      fs.mkdirSync(this.storageRoot, { recursive: true, mode: 0o700 });
+      fs.appendFileSync(path.join(this.storageRoot, "realtime-diagnostics.jsonl"), `${JSON.stringify(diagnostic)}\n`, { mode: 0o600 });
+    } catch {
+      console.warn("[siyuan-meeting] realtime diagnostic could not be saved");
+    }
+  }
+
   constructor(plugin) {
     this.plugin = plugin;
     this.events = new EventEmitter();
@@ -667,11 +689,17 @@ class MeetingController {
     // A refused key closes the handshake without a message the capture window
     // can read, so it would otherwise reconnect for the whole segment.
     isolated.webRequest.onHeadersReceived(doubaoFilter, (details, callback) => {
+      const headers = details.responseHeaders || {};
+      const logId = Object.entries(headers).find(([name]) => name.toLowerCase() === "x-tt-logid")?.[1]?.[0] || "";
+      this.recordRealtimeDiagnostic({ event: "http-response", httpStatus: details.statusCode, requestId: logId });
       if ([401, 403].includes(details.statusCode) && !capture.isDestroyed()) {
         capture.webContents.send(this.channel, { type: "realtime-rejected", recordingId: this.state.recordingId,
           error: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。" });
       }
       callback({});
+    });
+    isolated.webRequest.onErrorOccurred(doubaoFilter, (details) => {
+      this.recordRealtimeDiagnostic({ event: "network-error", networkError: details.error });
     });
     isolated.setDisplayMediaRequestHandler(async (request, callback) => {
       try {
@@ -797,6 +825,10 @@ class MeetingController {
         channel: message.channel, label: String(message.label || ""),
         text: String(message.text || ""), final: Boolean(message.final),
       } });
+      return;
+    }
+    if (message.type === "realtime-diagnostic") {
+      if (message.recordingId === this.state.recordingId) this.recordRealtimeDiagnostic(message);
       return;
     }
     if (message.type === "realtime") {
