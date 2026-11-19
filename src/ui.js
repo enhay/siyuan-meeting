@@ -1447,7 +1447,7 @@ function segmentCard(state, recording) {
     meta.append(gaps);
   }
   if (!recording.assetPath) {
-    const warning = h("span", "meeting-segment__warn", "未归档");
+    const warning = h("span", "meeting-segment__warn", recording.deleted ? "录音已删除" : "未归档");
     meta.append(warning);
   }
 
@@ -1483,6 +1483,27 @@ function segmentCard(state, recording) {
     }
   }
   actions.append(button);
+  if (recording.assetPath && !recording.deleted) {
+    const remove = h("button", "meeting-link", "删除录音");
+    remove.disabled = running || Boolean(taskPending) || (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy());
+    remove.title = remove.disabled ? "请先完成录音和转写任务" : "删除录音文件，保留转写文字";
+    remove.onclick = async () => {
+      if (!await confirmDialog("删除录音", "删除这段录音及其附件，已有转写文字会保留。删除后无法回听。", "删除录音")) return;
+      if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
+          (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
+        showMessage("请先完成录音和转写任务", 6000, "error");
+        return;
+      }
+      remove.disabled = true;
+      try {
+        await meetingStore.deleteRecording(state.meeting, recording.recordingId);
+        await refreshRecordings(state);
+        await refreshTranscript(state);
+        showMessage("录音已删除，转写文字已保留");
+      } catch (error) { remove.disabled = false; showMessage(error.message, 6000, "error"); }
+    };
+    actions.append(remove);
+  }
   selectButton.append(top, meta);
   card.append(selectButton, actions);
   selectButton.onclick = () => {

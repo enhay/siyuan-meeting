@@ -1,6 +1,7 @@
 "use strict";
 
 const { randomUUID } = require("./util");
+const path = require("node:path");
 const api = require("./siyuan-api");
 const { parseHotwords } = require("./hotwords");
 const {
@@ -33,6 +34,7 @@ const ATTR = {
   recordingName: "custom-recording-name",
   recordingFormat: "custom-recording-format",
   recordingAsset: "custom-recording-asset",
+  recordingDeleted: "custom-recording-deleted",
   recordingEvents: "custom-recording-events",
   recordingInterrupted: "custom-recording-interrupted",
   transcriptionStatus: "custom-recording-transcription-status",
@@ -380,6 +382,7 @@ async function readRecordings(meeting) {
         originalName: attrs[ATTR.recordingName] || "",
         format: attrs[ATTR.recordingFormat] || "",
         assetPath: isAssetPath(attrs[ATTR.recordingAsset]) ? attrs[ATTR.recordingAsset] : "",
+        deleted: attrs[ATTR.recordingDeleted] === "1",
         interrupted: attrs[ATTR.recordingInterrupted] === "1",
         events: parseEvents(attrs[ATTR.recordingEvents]),
         transcriptionStatus: attrs[ATTR.transcriptionStatus] || "",
@@ -396,6 +399,23 @@ async function readRecordings(meeting) {
     .filter((item) => item.recordingId)
     .sort((a, b) => a.index - b.index);
   return { transcriptId: transcript.id, recordings };
+}
+
+async function deleteRecording(meeting, recordingId) {
+  const { recordings } = await readRecordings(meeting);
+  const recording = recordings.find((item) => item.recordingId === recordingId);
+  if (!recording || !recording.assetPath || recording.deleted) throw new Error("录音不存在或已经删除");
+  const refs = await api.sql(`SELECT block_id FROM assets WHERE path=${sqlString(recording.assetPath.split("?")[0])}`);
+  if (refs.some((ref) => ref.block_id !== recording.blockId)) throw new Error("这份录音还被其他内容引用，请先移除其他引用");
+  const absolute = await api.resolveAssetPath(recording.assetPath);
+  const dataDir = globalThis.window?.siyuan?.config?.system?.dataDir;
+  if (!dataDir || !path.isAbsolute(absolute || "")) throw new Error("无法确认录音附件位置，未删除录音");
+  const relative = path.relative(dataDir, absolute);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("录音附件位置无效，未删除录音");
+  const attrs = await api.getBlockAttrs(recording.blockId);
+  await api.post("/api/file/removeFile", { path: `/data/${relative.split(path.sep).join("/")}` });
+  await api.post("/api/block/updateBlock", { id: recording.blockId, dataType: "markdown", data: "录音已删除，转写文字保留。" });
+  await api.setBlockAttrs(recording.blockId, { ...attrs, [ATTR.recordingAsset]: "", [ATTR.recordingDeleted]: "1" });
 }
 
 async function readTranscript(meeting) {
@@ -708,6 +728,7 @@ module.exports = {
   ensureRecording,
   appendRecording,
   readRecordings,
+  deleteRecording,
   readTranscript,
   renameTranscriptSpeaker,
   writeTranscript,

@@ -19,9 +19,9 @@ test("file adapters submit mono standard models and distinguish queued results f
   let status = "20000000";
   t.mock.method(cloud, "request", async (request) => {
     requests.push(request);
-    return { status: 200, headers: { "x-api-status-code": status }, text: JSON.stringify({ task_id: "task-123" }) };
+    return { status: 200, headers: { "x-api-status-code": status }, text: "{}" };
   });
-  assert.equal(await doubao.submit(config, "https://synthetic.invalid/audio.wav", "request-1"), "task-123");
+  assert.equal(await doubao.submit(config, "https://synthetic.invalid/audio.wav", "request-1"), "request-1");
   const request = requests.at(-1);
   assert.equal(request.headers["X-Api-Resource-Id"], "volc.seedasr.auc");
   assert.deepEqual(JSON.parse(request.body).request, { model_name: "bigmodel", enable_itn: true, enable_punc: true, enable_speaker_info: true, show_utterances: true, ssd_version: "300" });

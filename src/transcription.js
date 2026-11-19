@@ -273,6 +273,12 @@ class TranscriptionManager {
       for (const part of job.parts) {
         if (part.stage === "done") continue;
         signal.throwIfAborted();
+        if (job.service === "doubao" && part.stage === "submitting" && !part.taskId) {
+          await doubao.query(config, part.requestId, signal);
+          part.taskId = part.requestId;
+          part.stage = "submitted";
+          this.saveJob(job);
+        }
         if (part.stage === "submitting" && !part.taskId) {
           // A lost submit response cannot prove whether a billable task exists.
           if (Date.now() - part.submittedAt >= 24 * 3600 * 1000) {

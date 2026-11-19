@@ -99,10 +99,10 @@ async function submit(config, url, requestId, signal, hotwords = [], audio = { f
     request: { model_name: "bigmodel", enable_itn: true, enable_punc: true,
       enable_speaker_info: true, show_utterances: true, ssd_version: "300", ...doubaoCorpus(hotwords) },
   }, signal);
-  if (result.status !== 20000000 || typeof result.body.task_id !== "string" || !result.body.task_id) {
+  if (result.status !== 20000000) {
     throw cloud.failure("豆包未返回任务编号，请检查云端任务后再操作");
   }
-  return result.body.task_id;
+  return requestId;
 }
 
 async function query(config, taskId, signal) {

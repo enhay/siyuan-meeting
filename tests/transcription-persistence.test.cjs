@@ -216,6 +216,30 @@ test("a lost submit response stays uncertain and reopening never resubmits audio
   assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "incomplete");
 });
 
+test("a Doubao submission with a lost response resumes by its original request ID", async (t) => {
+  const cloud = require("../src/cloud");
+  const doubao = require("../src/doubao");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-doubao-resume-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ transcriptionService: "doubao" }) } });
+  const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
+  const id = "11111111-1111-4111-8111-111111111111", requestId = "22222222-2222-4222-8222-222222222222";
+  manager.saveJob({ id, meetingId: meeting.id, recordingId: recording.recordingId, service: "doubao", bucket: "meeting-1250000000", region: "ap-shanghai", phase: "ready", fingerprint: "old", parts: [{ name: "range-0-0.wav", key: `siyuan-meeting/${id}/0.wav`, stage: "submitting", requestId, submittedAt: Date.now(), startMs: 0, endMs: 1000 }] });
+  t.mock.method(store, "updateRecordingTranscription", async () => {});
+  t.mock.method(store, "transcriptFingerprint", async () => "old");
+  let saved = false;
+  t.mock.method(store, "writeTranscript", async () => { saved = true; });
+  t.mock.method(doubao, "submit", async () => assert.fail("must not submit again"));
+  t.mock.method(doubao, "query", async (_config, taskId) => {
+    assert.equal(taskId, requestId);
+    return [{ startMs: 0, endMs: 100, speaker: 0, speakerLabel: "说话人 1", text: "确认" }];
+  });
+  t.mock.method(cloud, "remove", async () => {});
+  await manager.start(meeting, recording, { resume: true, queryOnly: true });
+  assert.equal(saved, true);
+  assert.equal(manager.readJob(meeting.id, recording.recordingId), null);
+});
+
 test("saved recognition results survive a document outage without a second recognition request", async (t) => {
   const cloud = require("../src/cloud");
   const api = require("../src/siyuan-api");
@@ -304,7 +328,7 @@ test("imported M4A submits its original bytes and format, then resumes the saved
   });
   await manager.start(meeting, recording);
   const job = manager.readJob(meeting.id, recording.recordingId);
-  assert.equal(job.parts[0].taskId, "apple-task");
+  assert.equal(job.parts[0].taskId, job.parts[0].requestId);
   assert.equal(job.parts[0].format, "m4a");
   assert.deepEqual(uploaded.bytes, original);
   assert.deepEqual(submissions.map(({ audio: { url, ...format } }) => format), [{ format: "m4a" }]);
