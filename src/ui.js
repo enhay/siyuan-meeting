@@ -10,7 +10,7 @@ const prompts = require("./prompts");
 const { createTemplatePicker, createTemplateManager, openTemplateManager } = require("./template-ui");
 const ai = require("./ai");
 const { secret } = require("./transcription");
-const { findTranscriptMatches, playbackSegments } = require("./transcript-view");
+const { findTranscriptMatches, playbackSegments, transcriptRecordings } = require("./transcript-view");
 const {
   formatDuration,
   formatClock,
@@ -303,7 +303,7 @@ function confirmDialog(title, message, confirmLabel, { option = "" } = {}) {
       },
       content: `<div class="b3-dialog__content meeting-confirm">
         <p>${escapeHtml(message)}</p>
-        ${option ? `<label><input type="checkbox" class="meeting-confirm__option"> ${escapeHtml(option)}</label>` : ""}
+        ${option ? `<label><input type="checkbox" class="meeting-confirm__option" checked> ${escapeHtml(option)}</label>` : ""}
         <div class="meeting-confirm__actions">
           <button class="b3-button b3-button--cancel">取消</button>
           <button class="b3-button meeting-confirm__ok">${escapeHtml(confirmLabel)}</button>
@@ -768,7 +768,10 @@ function mountMeetingTab(plugin, tab) {
   }, 500);
   const refreshNativeTranscript = debounce(() => {
     if (state.destroyed || !state.meeting || state.transcriptEditing) return;
-    void refreshTranscript(state).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
+    void (async () => {
+      await refreshRecordings(state);
+      await refreshTranscript(state);
+    })().catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
   }, 500);
   onCleanup(() => refreshNativeTranscript.cancel());
 
@@ -1273,14 +1276,6 @@ async function applySeekToMeeting(state, seek) {
 
 async function refreshRecordings(state) {
   const { recordings } = await meetingStore.readRecordings(state.meeting);
-  // The save result is authoritative while SiYuan's SQL index catches up.
-  const saved = state.snapshot.lastSaved;
-  if (saved?.meetingDocId === state.docId && saved.recordingId && saved.assetPath &&
-      !recordings.some((item) => item.recordingId === saved.recordingId)) {
-    recordings.push({ ...saved, startedAt: saved.meta?.startedAt || "",
-      channels: saved.meta?.channels || 1, sampleRate: saved.meta?.sampleRate || 16000 });
-    recordings.sort((a, b) => a.index - b.index);
-  }
   state.recordings = recordings;
   state.meeting.segments = recordings.length;
   const available = recordings.filter((item) => !item.deleted);
@@ -1491,7 +1486,7 @@ function segmentCard(state, recording) {
     remove.disabled = running || Boolean(taskPending) || (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy());
     remove.title = remove.disabled ? "请先完成录音和转写任务" : "删除录音，可选择同时删除转写文字";
     remove.onclick = async () => {
-      const choice = await confirmDialog("删除录音", "删除这段录音及其附件后无法回听。未勾选时保留已有转写文字。", "删除录音", { option: "同时删除这段录音的转写文字" });
+      const choice = await confirmDialog("删除录音", "删除这段录音及其附件后无法回听。取消勾选可保留已有转写文字。", "删除录音", { option: "同时删除这段录音的转写文字" });
       if (!choice) return;
       if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
           (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
@@ -2023,12 +2018,12 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     if (!groups.has(segment.recordingId)) groups.set(segment.recordingId, []);
     groups.get(segment.recordingId).push(segment);
   }
-  for (const recording of state.recordings) {
+  for (const recording of transcriptRecordings(state.recordings, state.transcript)) {
     const segments = groups.get(recording.recordingId);
     if (!segments?.length) continue;
     const group = h("div", "meeting-transcript-group");
-    const title = h("div", "meeting-transcript-group__title", recordingTitle(recording.index));
-    title.append(h("span", "meeting-transcript-group__meta", recordingRange(recording)));
+    const title = h("div", "meeting-transcript-group__title", recording.orphaned ? "录音已移除" : recordingTitle(recording.index));
+    if (!recording.orphaned) title.append(h("span", "meeting-transcript-group__meta", recordingRange(recording)));
     group.append(title);
     for (const segment of segments) {
       const row = h("div", "meeting-transcript-row");

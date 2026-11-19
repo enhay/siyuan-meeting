@@ -369,6 +369,7 @@ async function readRecordings(meeting) {
   const recordings = blocks
     .map((block) => {
       const attrs = block.attrs;
+      const actualAsset = Object.hasOwn(block, "audioSrc") ? block.audioSrc : attrs[ATTR.recordingAsset];
       return {
         blockId: block.id,
         transcriptId: transcript.id,
@@ -381,8 +382,8 @@ async function readRecordings(meeting) {
         source: attrs[ATTR.recordingSource] || "",
         originalName: attrs[ATTR.recordingName] || "",
         format: attrs[ATTR.recordingFormat] || "",
-        assetPath: isAssetPath(attrs[ATTR.recordingAsset]) ? attrs[ATTR.recordingAsset] : "",
-        deleted: attrs[ATTR.recordingDeleted] === "1",
+        assetPath: isAssetPath(actualAsset) ? actualAsset : "",
+        deleted: attrs[ATTR.recordingDeleted] === "1" || (Boolean(attrs[ATTR.recordingAsset]) && !actualAsset),
         interrupted: attrs[ATTR.recordingInterrupted] === "1",
         events: parseEvents(attrs[ATTR.recordingEvents]),
         transcriptionStatus: attrs[ATTR.transcriptionStatus] || "",

@@ -243,12 +243,12 @@ async function listBlocksWithAttr(parentID, attrName) {
     for (const attr of element.attributes) {
       if (attr.name.startsWith("custom-")) attrs[attr.name] = attr.value;
     }
-    attrsById.set(attrs.id, attrs);
+    attrsById.set(attrs.id, { attrs, audioSrc: element.querySelector("audio")?.getAttribute("src") || "" });
   }
   return rows.flatMap((row) => {
-    const attrs = attrsById.get(row.id);
-    if (!attrs) throw new Error("会议文档在读取期间发生变化，请重新加载会议数据。");
-    return Object.hasOwn(attrs, attrName) ? [{ ...row, attrs }] : [];
+    const entry = attrsById.get(row.id);
+    if (!entry) throw new Error("会议文档在读取期间发生变化，请重新加载会议数据。");
+    return Object.hasOwn(entry.attrs, attrName) ? [{ ...row, ...entry }] : [];
   });
 }
 

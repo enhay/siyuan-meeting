@@ -2,7 +2,12 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { findTranscriptMatches, playbackSegments } = require("../src/transcript-view");
+const { findTranscriptMatches, playbackSegments, transcriptRecordings } = require("../src/transcript-view");
+
+test("transcript remains visible when its native recording block is removed", () => {
+  const records = transcriptRecordings([{ recordingId: "existing" }], [{ recordingId: "removed" }, { recordingId: "removed" }]);
+  assert.deepEqual(records, [{ recordingId: "existing" }, { recordingId: "removed", orphaned: true, assetPath: "" }]);
+});
 
 test("transcript search treats punctuation literally and locates repeated matches without changing source text", () => {
   const segments = [{ blockId: "first", text: "复核 A+B，再复核 a+b。" }, { blockId: "second", text: "A+B 已完成" }];

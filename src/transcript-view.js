@@ -16,4 +16,12 @@ function playbackSegments(segments, recordingId, currentMs) {
     currentMs >= segment.startMs && currentMs < segment.endMs);
 }
 
-module.exports = { findTranscriptMatches, playbackSegments };
+function transcriptRecordings(recordings, segments) {
+  const known = new Set(recordings.map((recording) => recording.recordingId));
+  const missing = [...new Set(segments.map((segment) => segment.recordingId))]
+    .filter((id) => !known.has(id))
+    .map((recordingId) => ({ recordingId, orphaned: true, assetPath: "" }));
+  return [...recordings, ...missing];
+}
+
+module.exports = { findTranscriptMatches, playbackSegments, transcriptRecordings };

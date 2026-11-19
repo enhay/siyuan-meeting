@@ -34,6 +34,19 @@ Module._load = function load(request, parent, isMain) {
 
 const meetingStore = require("../src/meeting-store");
 
+test("native audio changes control the recording shown by the plugin", async (t) => {
+  const api = require("../src/siyuan-api");
+  const attrs = { [meetingStore.ATTR.recordingId]: "recording", [meetingStore.ATTR.recordingAsset]: "assets/old.wav" };
+  let audioSrc = "assets/new.wav";
+  t.mock.method(api, "listChildDocs", async () => [{ id: "transcript" }]);
+  t.mock.method(api, "listBlocksWithAttr", async () => [{ id: "audio-block", attrs, audioSrc }]);
+  let result = await meetingStore.readRecordings({ id: "meeting" });
+  assert.equal(result.recordings[0].assetPath, "assets/new.wav");
+  audioSrc = "";
+  result = await meetingStore.readRecordings({ id: "meeting" });
+  assert.equal(result.recordings[0].deleted, true);
+});
+
 test("deleting a recording removes its unshared attachment while retaining transcript association", async (t) => {
   const api = require("../src/siyuan-api");
   const attrs = { [meetingStore.ATTR.recordingId]: "recording", [meetingStore.ATTR.recordingAsset]: "assets/audio.wav", [meetingStore.ATTR.recordingIndex]: "1" };
