@@ -12,7 +12,12 @@ const {
   clamp,
   isBlockId,
   isAssetPath,
+  waveformBars,
 } = require("../src/util");
+
+test("compressed waveform keeps the largest real peak in each time interval", () => {
+  assert.deepEqual(waveformBars([[0.1, 0], [0.8, 0], [0.2, 0], [0, 0.7]], 2), [0.8, 0.7]);
+});
 
 test("duration formatting matches the meeting timer rules", () => {
   assert.equal(formatDuration(0), "00:00");

@@ -20,6 +20,7 @@ const {
   escapeHtml,
   sha256,
   debounce,
+  waveformBars,
 } = require("./util");
 
 const SPEAKER_COLORS = 6;
@@ -1561,13 +1562,14 @@ function playerView(state, recording) {
   const wrapper = h("div", "meeting-player");
   wrapper.dataset.recordingId = recording.recordingId;
   wrapper.append(h("div", "meeting-player__title", `当前回听：${recordingTitle(recording.index)} · ${recordingRange(recording)}`));
-  if (state.audio.dataset.recordingId !== recording.recordingId) {
+  if (state.audio.dataset.recordingId !== recording.recordingId || state.audio.dataset.assetPath !== recording.assetPath) {
     try {
       state.audio.pause();
     } catch {
       // ignore
     }
     state.audio.dataset.recordingId = recording.recordingId;
+    state.audio.dataset.assetPath = recording.assetPath;
     if (recording.assetPath) {
       state.audio.src = `/${String(recording.assetPath).replace(/^\/+/, "")}`;
     } else {
@@ -1575,7 +1577,7 @@ function playerView(state, recording) {
       state.audio.load();
     }
     state.audio.playbackRate = state.playbackRate;
-    state.peaks = state.controller.readPeaks(recording);
+    state.peaks = recording.peaksStale ? null : state.controller.readPeaks(recording);
   }
 
   const row = h("div", "meeting-player__row");
@@ -1592,6 +1594,7 @@ function playerView(state, recording) {
   row.append(play);
 
   const wave = h("div", "meeting-player__wave");
+  if (!state.peaks?.points?.length) wave.title = "这段录音暂无波形，仍可正常回听";
   const canvas = document.createElement("canvas");
   canvas.className = "meeting-waveform";
   canvas.setAttribute("aria-hidden", "true");
@@ -1732,15 +1735,12 @@ function drawWaveform(state, progress) {
   const muted = styles.getPropertyValue("--meeting-wave-muted").trim() || "rgba(127,127,127,.3)";
   const points = state.peaks?.points || [];
   const bars = Math.max(1, Math.floor(width / 3));
+  const peaks = waveformBars(points, bars);
   const barWidth = 2;
   const gap = 1;
   for (let index = 0; index < bars; index++) {
     const fraction = bars <= 1 ? 0 : index / (bars - 1);
-    let value = 0;
-    if (points.length) {
-      const point = points[Math.min(points.length - 1, Math.round(fraction * (points.length - 1)))];
-      value = Math.max(Number(point?.[0] || 0), Number(point?.[1] || 0));
-    }
+    const value = peaks[index];
     const heightValue = Math.max(1.5, Math.min(1, value * 2.4) * (height - 4));
     const x = index * (barWidth + gap);
     const y = (height - heightValue) / 2;

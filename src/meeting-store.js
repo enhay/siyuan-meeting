@@ -383,6 +383,7 @@ async function readRecordings(meeting) {
         originalName: attrs[ATTR.recordingName] || "",
         format: attrs[ATTR.recordingFormat] || "",
         assetPath: isAssetPath(actualAsset) ? actualAsset : "",
+        peaksStale: Boolean(actualAsset && attrs[ATTR.recordingAsset] && actualAsset !== attrs[ATTR.recordingAsset]),
         deleted: attrs[ATTR.recordingDeleted] === "1" || (Boolean(attrs[ATTR.recordingAsset]) && !actualAsset),
         interrupted: attrs[ATTR.recordingInterrupted] === "1",
         events: parseEvents(attrs[ATTR.recordingEvents]),

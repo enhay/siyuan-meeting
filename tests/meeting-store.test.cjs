@@ -42,6 +42,7 @@ test("native audio changes control the recording shown by the plugin", async (t)
   t.mock.method(api, "listBlocksWithAttr", async () => [{ id: "audio-block", attrs, audioSrc }]);
   let result = await meetingStore.readRecordings({ id: "meeting" });
   assert.equal(result.recordings[0].assetPath, "assets/new.wav");
+  assert.equal(result.recordings[0].peaksStale, true);
   audioSrc = "";
   result = await meetingStore.readRecordings({ id: "meeting" });
   assert.equal(result.recordings[0].deleted, true);
