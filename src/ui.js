@@ -1615,6 +1615,9 @@ function playerView(state, recording) {
   wave.append(seek);
   const marks = h("div", "meeting-wave-marks");
   wave.append(marks);
+  const cursor = h("span", "meeting-wave-cursor");
+  cursor.setAttribute("aria-hidden", "true");
+  wave.append(cursor);
   row.append(wave);
 
   const meta = h("div", "meeting-player__meta");
@@ -1632,7 +1635,7 @@ function playerView(state, recording) {
   meta.append(times, rate);
   row.append(meta);
   wrapper.append(row);
-  state.player = { play, canvas, times, marks, recording, seek };
+  state.player = { play, canvas, times, marks, recording, seek, cursor };
   wrapper.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     openPlayerMenu(state, event, recording);
@@ -1734,15 +1737,16 @@ function drawWaveform(state, progress) {
   const played = styles.getPropertyValue("--meeting-wave-played").trim() || "#5b5b57";
   const muted = styles.getPropertyValue("--meeting-wave-muted").trim() || "rgba(127,127,127,.3)";
   const points = state.peaks?.points || [];
-  const bars = Math.max(1, Math.floor(width / 3));
-  const peaks = waveformBars(points, bars);
-  const barWidth = 2;
-  const gap = 1;
+  const bars = 48;
+  const placeholder = [0.25, 0.4, 0.7, 0.55, 0.9, 0.45, 0.3, 0.6];
+  const peaks = points.length ? waveformBars(points, bars) : Array.from({ length: bars }, (_, index) => placeholder[index % placeholder.length]);
+  const spacing = width / bars;
+  const barWidth = Math.min(2, spacing * 0.5);
   for (let index = 0; index < bars; index++) {
-    const fraction = bars <= 1 ? 0 : index / (bars - 1);
+    const fraction = (index + 0.5) / bars;
     const value = peaks[index];
-    const heightValue = Math.max(1.5, Math.min(1, value * 2.4) * (height - 4));
-    const x = index * (barWidth + gap);
+    const heightValue = Math.max(2, Math.min(1, value) * (height - 4));
+    const x = index * spacing + (spacing - barWidth) / 2;
     const y = (height - heightValue) / 2;
     context.fillStyle = fraction <= progress ? played : muted;
     context.beginPath();
@@ -1759,6 +1763,7 @@ function updatePlayer(state) {
     : Number(player.recording.seconds || 0);
   const current = Number(state.audio.currentTime || 0);
   const progress = total > 0 ? Math.min(1, current / total) : 0;
+  player.cursor.style.left = `${progress * 100}%`;
   const withHours = total >= 3600;
   player.times.textContent = `${formatDuration(current * 1000, { alwaysHours: withHours })} / ${formatDuration(
     total * 1000,

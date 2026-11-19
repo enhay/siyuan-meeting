@@ -34,22 +34,44 @@ let state = {
 // channel's sentence still being recognised.
 let finals = [];
 let interim = new Map();
-let levelHistory = [];
-let lastLevelSecond = -1;
+let stickParams = [];
 let stopMode = "";
 let stopPaused = false;
 let sticksElement = null;
 
-function renderStopContent(amplitude, { flat = false, warning = false, paused = false } = {}) {
-  const second = Math.floor(Number(state.elapsedMs || 0) / 1000);
-  if (second < lastLevelSecond) { levelHistory = []; lastLevelSecond = -1; }
-  if (!flat && second !== lastLevelSecond) {
-    levelHistory.push(Math.max(0, Math.min(1, amplitude)));
-    levelHistory = levelHistory.slice(-STICK_COUNT);
-    lastLevelSecond = second;
-  }
-  const mode = warning ? "warning" : flat || !levelHistory.some(Boolean) ? "flat" : "sticks";
+function mulberry32(seed) {
+  let value = seed;
+  return () => {
+    value += 0x6d2b79f5;
+    let t = value;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
+function buildStickParams() {
+  const mid = (STICK_COUNT - 1) / 2;
+  stickParams = [];
+  for (let index = 0; index < STICK_COUNT; index++) {
+    const distance = Math.abs(index - mid) / mid;
+    const base = 50 + 50 * (1 - distance);
+    const random = mulberry32((index + 1) * 10007);
+    const speed = 4 + random() * 3;
+    const phase = random() * Math.PI * 2;
+    const duration = (Math.PI * 2) / speed;
+    const delay = -(phase / (Math.PI * 2)) * duration;
+    stickParams.push({ maxScale: Math.max(0.25, Math.min(1, base / 100)), duration, delay });
+  }
+}
+
+function renderStopContent(amplitude, { flat = false, warning = false, paused = false } = {}) {
+  const mode = warning ? "warning" : flat || amplitude <= 0 ? "flat" : "sticks";
+  const clamped = Math.max(0, Math.min(1, amplitude));
+  const scale = 0.2 + 0.8 * clamped;
+
+  // Rebuilding the sticks every second would restart their CSS animation.
+  // Only switch the DOM on a mode change; otherwise just update the envelope.
   if (mode !== stopMode || (mode === "flat" && paused !== stopPaused)) {
     stopMode = mode;
     stopPaused = paused;
@@ -62,15 +84,19 @@ function renderStopContent(amplitude, { flat = false, warning = false, paused = 
       stopContent.innerHTML = `<div class="sticks is-flat${paused ? " is-paused" : ""}"><div class="flat-line"></div></div>`;
       return;
     }
-    stopContent.innerHTML = `<div class="sticks">${'<div class="stick-slot"><div class="stick"></div></div>'.repeat(STICK_COUNT)}</div>`;
+    const slots = stickParams
+      .map(
+        (item) =>
+          `<div class="stick-slot" style="transform:scaleY(${item.maxScale})"><div class="stick" style="animation-duration:${item.duration.toFixed(2)}s;animation-delay:${item.delay.toFixed(2)}s"></div></div>`,
+      )
+      .join("");
+    stopContent.innerHTML = `<div class="sticks" style="transform:scaleY(${scale.toFixed(3)})">${slots}</div>`;
     sticksElement = stopContent.querySelector(".sticks");
+    return;
   }
 
   if (mode === "sticks" && sticksElement) {
-    const levels = [...Array(Math.max(0, STICK_COUNT - levelHistory.length)).fill(0), ...levelHistory];
-    sticksElement.querySelectorAll(".stick").forEach((stick, index) => {
-      stick.style.transform = `scaleY(${Math.max(0.08, levels[index]).toFixed(3)})`;
-    });
+    sticksElement.style.transform = `scaleY(${scale.toFixed(3)})`;
   }
 }
 
@@ -246,6 +272,7 @@ ipcRenderer.on(channel, (_, next) => {
   render();
 });
 
+buildStickParams();
 open.innerHTML = OPEN_ICON;
 captionToggle.innerHTML = CAPTION_ICON;
 render();

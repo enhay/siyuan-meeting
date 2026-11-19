@@ -149,7 +149,7 @@ const PHASE_LABELS = {
 };
 
 function waveformBars(points, count) {
-  return Array.from({ length: count }, (_, index) => {
+  const bars = Array.from({ length: count }, (_, index) => {
     if (!points.length) return 0;
     const start = Math.floor(index * points.length / count);
     const end = Math.max(start + 1, Math.floor((index + 1) * points.length / count));
@@ -157,6 +157,8 @@ function waveformBars(points, count) {
     for (let i = start; i < end; i++) peak = Math.max(peak, Number(points[i]?.[0]) || 0, Number(points[i]?.[1]) || 0);
     return peak;
   });
+  const maximum = Math.max(0, ...bars);
+  return bars.map((value) => maximum ? value / maximum : 0);
 }
 
 function phaseLabel(phase) {

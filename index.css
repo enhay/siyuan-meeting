@@ -548,6 +548,7 @@
 .meeting-player__seek::-webkit-slider-runnable-track { height: 24px; background: transparent; }
 .meeting-player__seek::-webkit-slider-thumb { appearance: none; width: 2px; height: 24px; background: transparent; }
 .meeting-player__seek:focus-visible::-webkit-slider-thumb { background: var(--b3-theme-primary); }
+.meeting-wave-cursor { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; border-radius: 1px; background: var(--b3-theme-on-background); transform: translateX(-50%); pointer-events: none; }
 .meeting-wave-marks { position: absolute; inset: 0; pointer-events: none; }
 .meeting-wave-mark {
   position: absolute;
@@ -581,7 +582,7 @@
   outline: none;
   cursor: pointer;
 }
-.meeting-waveform { --meeting-wave-played: var(--b3-theme-on-background); --meeting-wave-muted: color-mix(in srgb, var(--b3-theme-on-background) 24%, transparent); }
+.meeting-waveform { --meeting-wave-played: var(--b3-theme-primary); --meeting-wave-muted: color-mix(in srgb, var(--b3-theme-on-background) 24%, transparent); }
 
 /* ---- transcript --------------------------------------------------------- */
 .meeting-transcription-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 8px; padding: 4px 2px; color: var(--meeting-muted); font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; }

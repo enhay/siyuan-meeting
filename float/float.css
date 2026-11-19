@@ -174,7 +174,7 @@ body[data-phase="paused"] .timer { opacity: 0.6; }
   border-radius: 999px;
   background: var(--bar-accent);
   transform-origin: center;
-  transition: transform 160ms ease-out;
+  animation: dancing-stick 1s ease-in-out infinite;
 }
 .sticks.is-flat {
   width: 26px;
@@ -231,7 +231,8 @@ body.is-save-failed .message { color: var(--bar-error); }
 }
 .message button:hover { background: var(--bar-control-fill-strong); }
 
+@keyframes dancing-stick { 0%, 100% { transform: scaleY(0.2); } 50% { transform: scaleY(1); } }
 @media (prefers-reduced-motion: reduce) {
   .envelope { transition: none; }
-  .sticks .stick { transition: none; }
+  .sticks .stick { animation: none; transform: scaleY(0.75); }
 }

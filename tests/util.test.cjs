@@ -16,7 +16,7 @@ const {
 } = require("../src/util");
 
 test("compressed waveform keeps the largest real peak in each time interval", () => {
-  assert.deepEqual(waveformBars([[0.1, 0], [0.8, 0], [0.2, 0], [0, 0.7]], 2), [0.8, 0.7]);
+  assert.deepEqual(waveformBars([[0.1, 0], [0.8, 0], [0.2, 0], [0, 0.4]], 2), [1, 0.5]);
 });
 
 test("duration formatting matches the meeting timer rules", () => {
