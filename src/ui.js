@@ -1,6 +1,7 @@
 "use strict";
 
 const { Menu, Dialog, showMessage, openSetting, Protyle } = require("siyuan");
+const { playbackMeter, spectrum } = require("./spectrum");
 const api = require("./siyuan-api");
 const { openImport } = require("./audio-import");
 const { parseCosEndpoint } = require("./cloud");
@@ -748,6 +749,8 @@ function mountMeetingTab(plugin, tab) {
     });
   });
 
+  state.meter = playbackMeter(state.audio, () => state.player?.spectrumView?.wake());
+  state.audio.addEventListener("playing", () => state.player?.spectrumView?.wake());
   state.audio.addEventListener("timeupdate", () => updatePlayer(state));
   state.audio.addEventListener("play", () => updatePlayer(state));
   state.audio.addEventListener("pause", () => updatePlayer(state));
@@ -839,6 +842,8 @@ function mountMeetingTab(plugin, tab) {
         // ignore cleanup errors
       }
     });
+    state.player?.spectrumView?.dispose();
+    state.meter?.dispose();
     clearTimeout(state.searchTimer);
     state.waveObserver?.disconnect();
     try {
@@ -1389,6 +1394,7 @@ function renderRecordings(state, section = state.root.querySelector('[data-secti
   if (!section) return;
   const playerSection = state.root.querySelector('[data-section="player"]');
   state.waveObserver?.disconnect();
+  state.player?.spectrumView?.dispose();
   state.player = null;
   playerSection?.replaceChildren();
   section.replaceChildren();
@@ -1402,22 +1408,23 @@ function renderRecordings(state, section = state.root.querySelector('[data-secti
 
   const list = h("div", "meeting-segments");
   for (const recording of available) {
-    list.append(segmentCard(state, recording));
+    list.append(segmentCard(state, recording, available.length > 1));
   }
   section.append(list);
 
   const selected = state.recordings.find((item) => item.recordingId === state.selectedRecordingId);
-  if (selected && playerSection && !isLiveTranscript(state) && !state.transcriptEditing) playerSection.append(playerView(state, selected));
+  if (selected && playerSection && !isLiveTranscript(state) && !state.transcriptEditing) playerSection.append(playerView(state, selected, available.length > 1));
 }
 
-function segmentCard(state, recording) {
+function segmentCard(state, recording, selectable) {
   const card = h("div", "meeting-segment");
   card.dataset.recordingId = recording.recordingId;
   card.classList.toggle("is-selected", recording.recordingId === state.selectedRecordingId);
-  const selectButton = h("button", "meeting-segment__select");
-  selectButton.type = "button";
-  selectButton.setAttribute("aria-pressed", String(recording.recordingId === state.selectedRecordingId));
-
+  const selectButton = h(selectable ? "button" : "div", "meeting-segment__select");
+  if (selectable) {
+    selectButton.type = "button";
+    selectButton.setAttribute("aria-pressed", String(recording.recordingId === state.selectedRecordingId));
+  }
   const task = transcriptionTask(state, recording);
   const status = task.status;
   card.dataset.state = status || "idle";
@@ -1427,7 +1434,7 @@ function segmentCard(state, recording) {
   const badge = h("span", `meeting-segment__badge status-${status || "none"}`, statusLabel(status, task.phase));
   badge.title = task.error;
   top.append(title, badge);
-  if (recording.recordingId === state.selectedRecordingId) top.append(h("span", "meeting-segment__current", "当前选中"));
+  if (selectable && recording.recordingId === state.selectedRecordingId) top.append(h("span", "meeting-segment__current", "当前选中"));
 
   const meta = h(
     "span",
@@ -1506,7 +1513,7 @@ function segmentCard(state, recording) {
   }
   selectButton.append(top, meta);
   card.append(selectButton, actions);
-  selectButton.onclick = () => {
+  if (selectable) selectButton.onclick = () => {
     state.selectedRecordingId = recording.recordingId;
     renderRecordings(state);
   };
@@ -1558,10 +1565,10 @@ async function startTranscription(state, recording) {
   }
 }
 
-function playerView(state, recording) {
+function playerView(state, recording, showTitle) {
   const wrapper = h("div", "meeting-player");
   wrapper.dataset.recordingId = recording.recordingId;
-  wrapper.append(h("div", "meeting-player__title", `当前回听：${recordingTitle(recording.index)} · ${recordingRange(recording)}`));
+  if (showTitle) wrapper.append(h("div", "meeting-player__title", `当前回听：${recordingTitle(recording.index)} · ${recordingRange(recording)}`));
   if (state.audio.dataset.recordingId !== recording.recordingId || state.audio.dataset.assetPath !== recording.assetPath) {
     try {
       state.audio.pause();
@@ -1634,8 +1641,15 @@ function playerView(state, recording) {
   };
   meta.append(times, rate);
   row.append(meta);
-  wrapper.append(row);
-  state.player = { play, canvas, times, marks, recording, seek, cursor };
+  const frequency = h("canvas", "meeting-player__spectrum");
+  frequency.setAttribute("aria-hidden", "true");
+  const controls = h("div", "meeting-player__controls");
+  controls.append(row, frequency);
+  wrapper.append(controls);
+  const spectrumView = spectrum(frequency, state.meter.read, 8);
+  const points = state.peaks?.points;
+  const bars = points?.length ? waveformBars(points, 48) : [];
+  state.player = { bars, spectrumView, play, canvas, times, marks, recording, seek, cursor };
   wrapper.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     openPlayerMenu(state, event, recording);
@@ -1736,10 +1750,15 @@ function drawWaveform(state, progress) {
   const styles = getComputedStyle(canvas);
   const played = styles.getPropertyValue("--meeting-wave-played").trim() || "#5b5b57";
   const muted = styles.getPropertyValue("--meeting-wave-muted").trim() || "rgba(127,127,127,.3)";
-  const points = state.peaks?.points || [];
-  const bars = 48;
-  const placeholder = [0.25, 0.4, 0.7, 0.55, 0.9, 0.45, 0.3, 0.6];
-  const peaks = points.length ? waveformBars(points, bars) : Array.from({ length: bars }, (_, index) => placeholder[index % placeholder.length]);
+  const peaks = player.bars;
+  const bars = peaks.length;
+  if (!bars) {
+    context.fillStyle = muted;
+    context.fillRect(0, height / 2, width, 2);
+    context.fillStyle = played;
+    context.fillRect(0, height / 2, width * progress, 2);
+    return;
+  }
   const spacing = width / bars;
   const barWidth = Math.min(2, spacing * 0.5);
   for (let index = 0; index < bars; index++) {

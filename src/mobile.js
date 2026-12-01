@@ -12,6 +12,8 @@ function element(tag, text = "") {
   return node;
 }
 
+const { playbackMeter, spectrum } = require("./spectrum");
+
 function installMobile(plugin) {
   let dialog = null, importDialog = null, generation = 0;
   const close = () => { dialog?.destroy(); dialog = null; };
@@ -182,7 +184,21 @@ function installMobile(plugin) {
     audio.controls = true;
     audio.preload = "none";
     audio.onerror = () => showMessage("录音暂时无法播放，请确认附件已同步；若当前设备不支持其编码，可在原录音设备回听。", 6000, "error");
-    player.append(playing, audio);
+    const row = element("div");
+    row.className = "meeting-player__controls";
+    const canvas = element("canvas");
+    canvas.className = "meeting-player__spectrum";
+    canvas.setAttribute("aria-hidden", "true");
+    row.append(audio, canvas);
+    player.append(playing, row);
+    const meter = playbackMeter(audio, () => view.wake());
+    const view = spectrum(canvas, meter.read, 8);
+    audio.addEventListener("playing", view.wake);
+    onClose(() => {
+      audio.removeEventListener("playing", view.wake);
+      view.dispose();
+      meter.dispose();
+    });
     function renderRecordings() {
       recordingCount.textContent = `录音 · ${saved.recordings.length}`;
       add.disabled = ["recording", "paused"].includes(meeting.status);
