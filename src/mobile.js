@@ -4,15 +4,13 @@ const { Dialog, Menu, Protyle, openMobileFileById, showMessage } = require("siyu
 const api = require("./siyuan-api");
 const store = require("./meeting-store");
 const { openImport } = require("./audio-import");
-const { formatSeconds, defaultMeetingTitle, isAssetPath, escapeHtml } = require("./util");
+const { formatSeconds, formatDate, defaultMeetingTitle, isAssetPath, escapeHtml } = require("./util");
 
 function element(tag, text = "") {
   const node = document.createElement(tag);
   node.textContent = text;
   return node;
 }
-
-const { playbackMeter, spectrum } = require("./spectrum");
 
 function installMobile(plugin) {
   let dialog = null, importDialog = null, generation = 0;
@@ -175,6 +173,7 @@ function installMobile(plugin) {
       importDialog = openImport(meeting, () => active() ? refresh() : undefined);
     });
     add.disabled = true;
+    const addHint = element("p", "这场会议仍在录音，请结束后再添加文件。");
     recordings.append(recordingCount, add, recordingList);
     const player = element("div");
     player.className = "meeting-mobile-player";
@@ -184,27 +183,19 @@ function installMobile(plugin) {
     audio.controls = true;
     audio.preload = "none";
     audio.onerror = () => showMessage("录音暂时无法播放，请确认附件已同步；若当前设备不支持其编码，可在原录音设备回听。", 6000, "error");
-    const row = element("div");
-    row.className = "meeting-player__controls";
-    const canvas = element("canvas");
-    canvas.className = "meeting-player__spectrum";
-    canvas.setAttribute("aria-hidden", "true");
-    row.append(audio, canvas);
-    player.append(playing, row);
-    const meter = playbackMeter(audio, () => view.wake());
-    const view = spectrum(canvas, meter.read, 8);
-    audio.addEventListener("playing", view.wake);
-    onClose(() => {
-      audio.removeEventListener("playing", view.wake);
-      view.dispose();
-      meter.dispose();
-    });
+    player.append(playing, audio);
     function renderRecordings() {
+      if (saved.recordings.length) {
+        recordings.insertBefore(add, recordingList);
+      } else {
+        recordings.before(add);
+      }
+      recordings.hidden = !saved.recordings.length;
       recordingCount.textContent = `录音 · ${saved.recordings.length}`;
       add.disabled = ["recording", "paused"].includes(meeting.status);
       recordingList.replaceChildren();
-      if (add.disabled) recordingList.append(element("p", "这场会议仍在录音，请结束后再添加文件。"));
-      if (!saved.recordings.length) recordingList.append(element("p", "还没有录音。"));
+      if (add.disabled) add.after(addHint);
+      else addHint.remove();
       for (const recording of saved.recordings) {
         const name = recording.originalName || `录音 ${recording.index}`;
         const choose = button("", async () => {
@@ -229,7 +220,9 @@ function installMobile(plugin) {
         recordingList.append(choose);
       }
     }
-    root.append(toolbar, nav, content, recordings, player);
+    const loading = element("p", "加载中");
+    loading.setAttribute("role", "status");
+    root.append(toolbar, loading);
     async function refresh() {
       if (refreshing) return;
       refreshing = true;
@@ -240,6 +233,7 @@ function installMobile(plugin) {
           store.readRecordings(next), store.findChild(id, "transcript"), store.readSummaries(next),
         ]);
         if (!active()) return;
+        if (!meeting) loading.replaceWith(nav, content, recordings, player);
         meeting = next;
         saved = nextSaved;
         setTitle(meeting.title);
@@ -253,6 +247,14 @@ function installMobile(plugin) {
         for (const tab of tabs) syncTab(tab, true);
         selectTab(selected);
         renderRecordings();
+      } catch (error) {
+        if (active() && !meeting) {
+          loading.hidden = false;
+          loading.textContent = error.message;
+          loading.append(button("重试", refresh));
+          return;
+        }
+        throw error;
       } finally {
         refreshing = false;
         if (active()) root.setAttribute("aria-busy", "false");
@@ -262,7 +264,7 @@ function installMobile(plugin) {
   }
 
   function create() {
-    const { root } = shell("新建会议");
+    const { root, active } = shell("新建会议");
     const titleLabel = element("label", "会议名称");
     const title = element("input");
     title.value = defaultMeetingTitle();
@@ -280,10 +282,10 @@ function installMobile(plugin) {
       submit.disabled = true;
       try {
         const meeting = await store.createMeeting({ title: title.value, notebookId: notebook.value });
-        await detail(meeting.id);
+        if (active()) await detail(meeting.id);
       } finally { submit.disabled = false; }
     });
-    root.append(titleLabel, notebookLabel, submit);
+    root.append(titleLabel, notebookLabel, button("返回", list), submit);
   }
   async function list() {
     const { root, active } = shell("会议");
@@ -299,7 +301,12 @@ function installMobile(plugin) {
     const render = () => {
       content.replaceChildren();
       const visible = meetings.filter((meeting) => meeting.title.toLowerCase().includes(search.value.trim().toLowerCase()));
-      for (const meeting of visible) content.append(button(meeting.title, () => detail(meeting.id)));
+      for (const meeting of visible) {
+        const row = button(meeting.title, () => detail(meeting.id));
+        const date = formatDate(meeting.firstRecordedAt || meeting.startedAt || meeting.created);
+        row.append(element("small", [date, `${meeting.segments} 段录音`].filter(Boolean).join(" · ")));
+        content.append(row);
+      }
       if (!visible.length) content.append(element("p", meetings.length ? "没有匹配的会议" : "还没有会议，创建后即可添加已有录音。"));
     };
     search.oninput = render;

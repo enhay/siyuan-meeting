@@ -31,6 +31,23 @@ function playbackMeter(audio, onReady) {
     };
 }
 
+function observeTheme(element, callback) {
+    const doc = element.ownerDocument;
+    const observer = new doc.defaultView.MutationObserver(callback);
+    observer.observe(doc.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme-mode', 'data-light-theme', 'data-dark-theme']
+    });
+    const onLoad = event => {
+        if (event.target.rel === 'stylesheet') callback();
+    };
+    doc.head.addEventListener('load', onLoad, true);
+    return () => {
+        observer.disconnect();
+        doc.head.removeEventListener('load', onLoad, true);
+    };
+}
+
 function spectrum(canvas, read, bands) {
     const win = canvas.ownerDocument.defaultView;
     const renderer = new AlwaveCanvasRenderer(canvas, { bandCount: bands, capsuleWidth: 4, capsuleSpacing: 3 });
@@ -63,19 +80,24 @@ function spectrum(canvas, read, bands) {
         const pitch = Math.min(7, canvas.clientWidth / bands);
         renderer.capsuleWidth = pitch * 4 / 7;
         renderer.capsuleSpacing = pitch * 3 / 7;
+        refreshColor();
+    }
+    function refreshColor() {
         renderer.setColor(win.getComputedStyle(canvas).color);
         if (read() || frame) wake();
         else renderer.render(zeros, 1 / 60, false);
     }
     const observer = new win.ResizeObserver(resize);
     observer.observe(canvas);
+    const stopTheme = observeTheme(canvas, refreshColor);
     reduced.addEventListener('change', wake);
     resize();
     return { wake, dispose() {
         observer.disconnect();
+        stopTheme();
         reduced.removeEventListener('change', wake);
         win.cancelAnimationFrame(frame);
     }};
 }
 
-module.exports = { playbackMeter, spectrum };
+module.exports = { observeTheme, playbackMeter, spectrum };

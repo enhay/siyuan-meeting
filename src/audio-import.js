@@ -108,22 +108,29 @@ function openImport(meeting, onImported = () => {}) {
       <label>录音文件<input type="file" accept=".m4a,.mp3,.wav,audio/mp4,audio/mpeg,audio/wav"></label>
       <p class="meeting-import-hint">支持 M4A（含苹果语音备忘录）、MP3、WAV。原文件保留，转写在电脑端进行。</p>
       <p role="status" aria-live="polite"></p>
-      <button type="button" class="b3-button" disabled>添加到会议</button>
+      <div class="meeting-import__actions">
+        <button type="button" class="b3-button b3-button--cancel" data-action="cancel">取消</button>
+        <button type="button" class="b3-button" data-action="import" disabled>添加到会议</button>
+      </div>
     </div>` });
   const root = dialog.element.querySelector(".meeting-import");
   const input = root.querySelector("input");
   const status = root.querySelector('[role="status"]');
-  const button = root.querySelector("button");
+  const button = root.querySelector('[data-action="import"]');
+  const cancel = root.querySelector('[data-action="cancel"]');
+  cancel.onclick = () => dialog.destroy();
   let ticket, busy = false;
   input.onchange = () => {
     ticket = input.files[0] ? { file: input.files[0] } : null;
     button.disabled = !ticket;
     status.textContent = "";
+    delete status.dataset.state;
   };
   button.onclick = async () => {
     if (!ticket || busy) return;
     busy = true;
-    button.disabled = input.disabled = true;
+    cancel.disabled = button.disabled = input.disabled = true;
+    delete status.dataset.state;
     status.textContent = "正在读取并保存录音，请保持思源在前台…";
     try {
       const result = await importRecording(meeting, ticket);
@@ -132,10 +139,11 @@ function openImport(meeting, onImported = () => {}) {
       try { await onImported(result); }
       catch { showMessage("录音已保存，请重新打开会议刷新内容", 5000); }
     } catch (error) {
+      status.dataset.state = "error";
       status.textContent = error.message + (ticket.assetPath ? `。附件已保存：${ticket.assetPath}，可点击按钮重试归档。` : "");
     } finally {
       busy = false;
-      button.disabled = input.disabled = false;
+      cancel.disabled = button.disabled = input.disabled = false;
     }
   };
   return dialog;

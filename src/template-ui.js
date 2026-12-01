@@ -44,7 +44,7 @@ function createTemplatePicker({ store, selectedId, disabled = false, onSelect, o
   return wrapper;
 }
 
-function createTemplateManager({ store, selectedId = "general", onUse, onClose, confirm }) {
+function createTemplateManager({ store, selectedId = "general", onUse, onClose, confirm, embedded = false }) {
   let currentId = store.get(selectedId)?.id || "general";
   let original = null;
   let busy = false;
@@ -83,13 +83,23 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
     if (!currentId) select.prepend(new Option("新建自定义模板", "", true, true));
     for (const name of ["name", "prompt", "markdown"]) {
       input(name).value = template[name];
-      input(name).readOnly = builtin || !store.ready;
+      input(name).readOnly = !store.ready;
+      const label = input(name).parentElement;
+      let display = label.querySelector("pre");
+      if (!display) {
+        display = node("pre", "meeting-template-manager__preview");
+        label.append(display);
+      }
+      display.textContent = template[name];
+      input(name).hidden = builtin;
+      display.hidden = !builtin;
     }
+    action("copy").textContent = builtin ? "复制为自定义模板" : "复制";
     action("delete").hidden = builtin || !currentId;
     action("save").textContent = builtin ? "使用模板" : onUse ? "保存并使用" : "保存模板";
     action("save").hidden = builtin && !onUse;
     field("hint").textContent = builtin
-      ? "内置模板可复制后修改。提示词规定整理要求，Markdown 模板定义输出结构。"
+      ? "内置只读"
       : "提示词和 Markdown 模板至少填写一项。模板示例不作为会议事实；保存后不会自动生成纪要。";
     field("notice").textContent = "";
     field("error").textContent = store.error;
@@ -127,8 +137,9 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
   action("close").onclick = async () => {
     if (!busy && await allowDiscard()) onClose();
   };
-  action("save").onclick = async () => {
-    if (busy) return;
+  action("save").parentElement.hidden = embedded;
+  async function save() {
+    if (busy) return false;
     setBusy(true);
     field("error").textContent = "";
     element.dataset.state = "saving";
@@ -152,16 +163,19 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
         field("notice").textContent = "模板已保存。";
       }
       element.dataset.state = "saved";
+      return true;
     } catch (error) {
       field("error").textContent = error.message;
       element.dataset.state = "error";
+      return false;
     } finally {
       setBusy(false);
     }
-  };
+  }
+  action("save").onclick = save;
   action("delete").onclick = async () => {
     if (busy || !currentId) return;
-    if (!await confirm("删除自定义模板", "已有纪要会保留。使用此模板的会议需要重新选择模板后才能生成。", "删除模板")) return;
+    if (!await confirm("删除自定义模板", "已有纪要会保留。使用此模板的会议需要重新选择模板后才能生成。", "删除模板", { danger: true })) return;
     setBusy(true);
     try {
       await store.remove(currentId);
@@ -176,7 +190,14 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
     }
   };
   render(store.get(currentId));
-  return { element, canClose: async () => !busy && await allowDiscard() };
+  return {
+    element,
+    dirty,
+    get busy() { return busy; },
+    focusInvalid() { input(input("name").value.trim() ? "prompt" : "name").focus(); },
+    saveDraft: () => !busy && (!dirty() || save()),
+    canClose: async () => !busy && await allowDiscard(),
+  };
 }
 
 function openTemplateManager(options) {
@@ -184,7 +205,18 @@ function openTemplateManager(options) {
     title: "纪要模板", width: "720px", hideCloseIcon: true,
     content: '<div class="b3-dialog__content"></div>',
   });
-  const manager = createTemplateManager({ ...options, onClose: () => dialog.destroy() });
+  const close = dialog.destroy.bind(dialog);
+  const manager = createTemplateManager({ ...options, onClose: close });
+  let closing = false;
+  dialog.destroy = async () => {
+    if (closing) return;
+    closing = true;
+    try {
+      if (await manager.canClose()) close();
+    } finally {
+      closing = false;
+    }
+  };
   dialog.element.querySelector(".b3-dialog__content").append(manager.element);
   return dialog;
 }

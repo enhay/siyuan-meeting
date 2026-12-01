@@ -14,8 +14,10 @@ const { effectiveHotwords, validateHotwords, doubaoCorpus } = require("./hotword
 const { recover, finalizeInterrupted } = require("../capture/storage.cjs");
 const { clamp, isBlockId, isAssetPath } = require("./util");
 
-const FLOAT_WIDTH = 200;
-const FLOAT_HEIGHT = 67;
+const FLOAT_WIDTH = 220;
+const FLOAT_HEIGHT = 46; // 38px controls and 4px insets.
+const FLOAT_HANDLE_HEIGHT = 21;
+const FLOAT_FAILURE_WIDTH = 244;
 // The captions toggle adds one 30-wide control; open captions add two lines above.
 const FLOAT_CAPTION_CONTROL_WIDTH = 30;
 const FLOAT_CAPTION_WIDTH = 360;
@@ -151,6 +153,7 @@ class MeetingController {
     this.floatWin = null;
     this.floatShouldShow = false;
     this.floatMoved = false;
+    this.floatHovered = false;
     this.floatTimer = null;
     this.savedTimer = null;
     this.retryTimer = null;
@@ -1309,6 +1312,8 @@ class MeetingController {
       },
     });
     this.floatWin = win;
+    this.floatThemeObserver = new MutationObserver(() => this.updateFloat(this.snapshot()));
+    this.floatThemeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme-mode"] });
     win.setAlwaysOnTop(true, "floating");
     // Without skipTransformProcessType macOS briefly hides every SiYuan window.
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
@@ -1336,6 +1341,8 @@ class MeetingController {
   }
 
   isDark() {
+    const theme = document.documentElement.dataset.themeMode;
+    if (theme === "dark" || theme === "light") return theme === "dark";
     const appearance = window.siyuan?.config?.appearance;
     if (!appearance) return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches || false;
     if (appearance.modeOS) return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches || false;
@@ -1356,6 +1363,7 @@ class MeetingController {
 
   hideFloat() {
     this.floatShouldShow = false;
+    this.floatHovered = false;
     if (this.floatWin && !this.floatWin.isDestroyed()) this.floatWin.hide();
   }
 
@@ -1392,10 +1400,10 @@ class MeetingController {
   }
 
   // Captions open and close around the bar's bottom edge and horizontal centre.
-  resizeFloat({ available, visible }) {
+  resizeFloat({ available, visible }, saveFailed) {
     const win = this.floatWin;
-    const width = visible ? FLOAT_CAPTION_WIDTH : FLOAT_WIDTH + (available ? FLOAT_CAPTION_CONTROL_WIDTH : 0);
-    const height = FLOAT_HEIGHT + (visible ? FLOAT_CAPTION_HEIGHT : 0);
+    const width = saveFailed ? FLOAT_FAILURE_WIDTH : visible ? FLOAT_CAPTION_WIDTH : FLOAT_WIDTH + (available ? FLOAT_CAPTION_CONTROL_WIDTH : 0);
+    const height = FLOAT_HEIGHT + (visible || this.floatHovered ? FLOAT_HANDLE_HEIGHT : 0) + (visible ? FLOAT_CAPTION_HEIGHT : 0);
     const bounds = win.getBounds();
     if (bounds.width === width && bounds.height === height) return;
     const work = remote.screen.getDisplayMatching(bounds).workArea;
@@ -1408,7 +1416,7 @@ class MeetingController {
     if (!this.floatWin || this.floatWin.isDestroyed()) return;
     const levels = snapshot.levels || [0, 0];
     const captions = this.floatCaptions(snapshot);
-    this.resizeFloat(captions);
+    this.resizeFloat(captions, snapshot.saveFailed);
     this.floatWin.webContents.send(this.channel, {
       phase: snapshot.phase,
       elapsedMs: snapshot.elapsedMs,
@@ -1424,7 +1432,10 @@ class MeetingController {
 
   onFloatMessage(message) {
     if (!message) return;
-    if (message.type === "hide") {
+    if (message.type === "hover") {
+      this.floatHovered = message.hovered === true && this.floatShouldShow;
+      if (this.floatWin && !this.floatWin.isDestroyed()) this.resizeFloat(this.floatCaptions(this.state), this.state.saveFailed);
+    } else if (message.type === "hide") {
       this.hideFloat();
     } else if (message.type === "open") {
       this.openCurrentMeeting();
@@ -1441,6 +1452,7 @@ class MeetingController {
 
   async shutdown() {
     this.shuttingDown = true;
+    this.floatThemeObserver?.disconnect();
     clearTimeout(this.floatTimer);
     clearTimeout(this.savedTimer);
     clearTimeout(this.retryTimer);

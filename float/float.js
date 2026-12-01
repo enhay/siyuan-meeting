@@ -13,11 +13,9 @@ const message = document.getElementById("message");
 const captions = document.getElementById("captions");
 const captionToggle = document.getElementById("caption-toggle");
 const STICK_COUNT = 5;
-const PAUSE_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1" fill="currentColor"/><rect x="9.5" y="2.5" width="3" height="11" rx="1" fill="currentColor"/></svg>';
-const PLAY_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 3.2c0-.8.9-1.3 1.6-.9l7 4.8c.6.4.6 1.3 0 1.7l-7 4.8c-.7.5-1.6 0-1.6-.9V3.2Z" fill="currentColor"/></svg>';
-const OPEN_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 7.8 8.2M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const CAPTION_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 7h4M10 7h1.5M4.5 9.8h1.5M7.5 9.8h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
-const WARNING_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true" fill="none"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 5.8v4.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="13.9" r="0.9" fill="currentColor"/></svg>';
+function icon(name, size = 14) {
+  return `<svg width="${size}" height="${size}" aria-hidden="true"><use href="#iconMeeting${name}"></use></svg>`;
+}
 
 let state = {
   phase: "idle",
@@ -77,7 +75,7 @@ function renderStopContent(amplitude, { flat = false, warning = false, paused = 
     stopPaused = paused;
     sticksElement = null;
     if (mode === "warning") {
-      stopContent.innerHTML = `<span class="warning" aria-hidden="true">${WARNING_ICON}</span>`;
+      stopContent.innerHTML = `<span class="warning" aria-hidden="true">${icon("Warning", 20)}</span>`;
       return;
     }
     if (mode === "flat") {
@@ -114,17 +112,18 @@ function applyColors() {
   const opacity = Math.min(0.95, Math.max(0.35, Number(state.opacity) || 0.9));
   const dark = Boolean(state.dark);
   const content = dark ? "rgb(255, 255, 255)" : "rgb(31, 28, 26)";
-  const rgb = dark ? "110, 112, 102" : "219, 217, 209";
+  const rgb = dark ? "34, 34, 38" : "244, 241, 235";
   const root = document.documentElement.style;
-  root.setProperty("--bar-surface", `rgba(${rgb}, ${opacity * 0.82})`);
+  root.setProperty("--bar-surface", `rgba(${rgb}, ${opacity})`);
   root.setProperty("--bar-envelope-surface", `rgba(${rgb}, ${Math.min(opacity * 1.08, 0.95)})`);
   root.setProperty("--bar-content", content);
   root.setProperty("--bar-handle", dark ? "rgba(255, 255, 255, 0.48)" : "rgba(31, 28, 26, 0.36)");
   root.setProperty("--bar-stroke", dark ? "rgba(255, 255, 255, 0.14)" : "rgba(31, 28, 26, 0.12)");
   root.setProperty("--bar-control-fill", dark ? "rgba(255, 255, 255, 0.08)" : "rgba(31, 28, 26, 0.07)");
   root.setProperty("--bar-control-fill-strong", dark ? "rgba(255, 255, 255, 0.14)" : "rgba(31, 28, 26, 0.12)");
-  root.setProperty("--bar-accent", "rgb(255, 51, 77)");
-  root.setProperty("--bar-error", "rgb(255, 64, 61)");
+  root.setProperty("--bar-label-surface", `rgba(${rgb}, 0.8)`);
+  root.setProperty("--bar-accent", dark ? "#ffacb7" : "#93172f");
+  root.setProperty("--bar-error", dark ? "#ffb1a7" : "#94271e");
 }
 
 function renderCaptions() {
@@ -147,7 +146,7 @@ function renderCaptions() {
   const lines = [...finals, ...[...interim.keys()].sort().map((key) => ({ ...interim.get(key), pending: true }))];
   if (!lines.length) {
     const line = document.createElement("p");
-    line.className = "caption is-pending";
+    line.className = "caption is-pending is-notice";
     line.textContent = notice || "正在聆听…";
     captions.replaceChildren(line);
     return;
@@ -202,7 +201,9 @@ function render() {
     return;
   }
   if (state.saveFailed) {
-    message.replaceChildren(document.createTextNode("保存失败"));
+    const label = document.createElement("span");
+    label.textContent = "保存失败";
+    message.replaceChildren(label);
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "打开会议";
@@ -231,7 +232,7 @@ function render() {
   const paused = phase === "paused";
   if (pause.dataset.kind !== (paused ? "play" : "pause")) {
     pause.dataset.kind = paused ? "play" : "pause";
-    pause.innerHTML = paused ? PLAY_ICON : PAUSE_ICON;
+    pause.innerHTML = icon(paused ? "Play" : "Pause");
   }
   const pauseLabel = paused ? "继续录音" : "暂停录音";
   pause.setAttribute("aria-label", pauseLabel);
@@ -249,8 +250,15 @@ function render() {
     : "结束录音";
 }
 
-envelope.addEventListener("mouseenter", () => body.classList.add("is-hovered"));
-envelope.addEventListener("mouseleave", () => body.classList.remove("is-hovered"));
+function setHovered(hovered) {
+  body.classList.toggle("is-hovered", hovered);
+  ipcRenderer.send(channel, { type: "hover", hovered });
+}
+envelope.addEventListener("mouseenter", () => setHovered(true));
+envelope.addEventListener("mouseleave", () => setHovered(false));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) setHovered(false);
+});
 
 pause.addEventListener("click", () => {
   ipcRenderer.send(channel, { type: state.phase === "paused" ? "resume" : "pause" });
@@ -273,6 +281,6 @@ ipcRenderer.on(channel, (_, next) => {
 });
 
 buildStickParams();
-open.innerHTML = OPEN_ICON;
-captionToggle.innerHTML = CAPTION_ICON;
+open.innerHTML = icon("Open");
+captionToggle.innerHTML = icon("Captions");
 render();

@@ -34,6 +34,10 @@ function formatClockSeconds(value) {
 }
 
 function formatDate(value) {
+  // SiYuan's blocks.created is a local YYYYMMDDHHmmss timestamp.
+  if (typeof value === "string" && /^\d{14}$/.test(value)) {
+    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+  }
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;

@@ -83,6 +83,38 @@ class TranscriptionManager {
     catch { return false; }
   }
 
+  async testConnection({ service, apiKey, secretId, secretKey, cosEndpoint }, cancelSignal) {
+    const client = Object.hasOwn(CLIENTS, service) && CLIENTS[service];
+    const config = service === "tencent" ? { secretId, secretKey } : { apiKey };
+    if (!client || !client.isConfigured(config)) throw cloud.failure("请填写所选转写服务的密钥");
+    const cos = { secretId, secretKey, ...cloud.parseCosEndpoint(cosEndpoint) };
+    if (!tencent.isConfigured(cos)) throw cloud.failure("请填写 COS 的 SecretId 和 SecretKey");
+    const file = path.join(window.siyuan.config.system.dataDir, "plugins", this.plugin.name, "capture", "connection-test.wav");
+    if (!fs.existsSync(file)) throw cloud.failure("插件缺少测试录音，请检查安装文件");
+    const id = crypto.randomUUID();
+    const key = `siyuan-meeting/${id}/0.wav`;
+    const controller = new AbortController();
+    const timeout = AbortSignal.timeout(60000);
+    const signal = AbortSignal.any([controller.signal, timeout, ...(cancelSignal ? [cancelSignal] : [])]);
+    signal.throwIfAborted();
+    this.jobs.set(id, controller);
+    let problem;
+    try {
+      await cloud.upload(cos, key, file, signal);
+      const task = await client.submit(config, cloud.downloadUrl(cos, key), id, signal);
+      while (await client.query(config, task, signal) === null) await delay(2000, undefined, { signal });
+    } catch (error) {
+      problem = timeout.aborted ? "测试超时，尚未确认会后识别结果" : signal.aborted ? "测试已停止" : error.message;
+    } finally {
+      this.jobs.delete(id);
+      // A lost upload response may still have left the synthetic clip in COS.
+      try { await cloud.remove(cos, key, AbortSignal.timeout(10000)); }
+      catch { throw cloud.failure([problem, `请在 COS 检查并清理测试文件 ${key}`].filter(Boolean).join("。")); }
+    }
+    if (problem) throw cloud.failure(problem);
+    return "会后识别通过，COS 测试文件已删除";
+  }
+
   async realtimeConfig() {
     const config = this.config("tencent");
     const key = crypto.createHash("sha256").update(`${config.secretId}:${config.secretKey}`).digest("hex");

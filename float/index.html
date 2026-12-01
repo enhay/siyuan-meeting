@@ -7,6 +7,27 @@
   <link rel="stylesheet" href="float.css">
 </head>
 <body>
+  <svg id="meeting-symbols" width="0" height="0" aria-hidden="true">
+<symbol id="iconMeetingStop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>
+</symbol>
+<symbol id="iconMeetingPause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+  <rect x="7" y="5" width="3.5" height="14" rx="1.4" fill="currentColor" stroke="none"/>
+  <rect x="13.5" y="5" width="3.5" height="14" rx="1.4" fill="currentColor" stroke="none"/>
+</symbol>
+<symbol id="iconMeetingPlay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+  <path d="M8 5.6c0-1 1.1-1.6 1.9-1.1l9.2 6.4c.8.5.8 1.7 0 2.2l-9.2 6.4c-.8.5-1.9 0-1.9-1.1V5.6Z" fill="currentColor" stroke="none"/>
+</symbol>
+<symbol id="iconMeetingOpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M14 4h6v6M20 4l-8.5 8.5M9.5 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5"/>
+</symbol>
+<symbol id="iconMeetingCaptions" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+  <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 10h4m4 0h4M6 14h2m4 0h6"/>
+</symbol>
+<symbol id="iconMeetingWarning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3.2 21.2 20H2.8L12 3.2Z"/><path d="M12 9v5"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>
+</symbol>
+  </svg>
   <div id="envelope" class="envelope" data-phase="recording">
     <div id="handle" class="hover-handle" aria-hidden="true"><div class="handle-dots"></div></div>
     <div id="captions" class="captions" aria-live="off"></div>
@@ -15,7 +36,7 @@
         <button class="control stop" id="stop" type="button" aria-label="结束录音" title="结束录音">
           <span class="stop-content" id="stop-content" aria-hidden="true"></span>
           <span class="stop-label" aria-hidden="true">
-            <svg class="stop-icon" width="9" height="9" viewBox="0 0 9 9"><rect x="0.5" y="0.5" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
+            <svg class="stop-icon" width="9" height="9" viewBox="0 0 24 24"><use href="#iconMeetingStop"></use></svg>
             <span>结束</span>
           </span>
         </button>

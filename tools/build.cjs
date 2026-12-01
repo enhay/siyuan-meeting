@@ -104,4 +104,17 @@ fs.writeFileSync(
   path.join(root, "index.css"),
   `/* Generated from src/styles.css by tools/build.cjs — do not edit directly. */\n${styles}`,
 );
+// The floating panel is a separate document and cannot reference the host sprite.
+const { ICONS } = require("../src/icons");
+const floatIcons = new Set(["Stop", "Play", "Pause", "Open", "Warning", "Captions"]);
+const symbols = Array.from(ICONS.matchAll(/<symbol id="iconMeeting(\w+)"[\s\S]*?<\/symbol>/g))
+  .filter((match) => floatIcons.has(match[1])).map((match) => match[0]);
+const floatPath = path.join(root, "float", "index.html");
+const floatingPage = fs.readFileSync(floatPath, "utf8").replace(
+  /(<svg id="meeting-symbols"[^>]*>)[\s\S]*?<\/svg>/,
+  `$1
+${symbols.join("\n")}
+  </svg>`,
+);
+fs.writeFileSync(floatPath, floatingPage);
 process.stdout.write(`bundled ${files.length} modules into index.js and generated index.css\n`);

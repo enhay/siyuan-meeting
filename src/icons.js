@@ -24,6 +24,9 @@ const ICONS = `
 <symbol id="iconMeetingOpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <path d="M14 4h6v6M20 4l-8.5 8.5M9.5 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3.5"/>
 </symbol>
+<symbol id="iconMeetingCaptions" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+  <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 10h4m4 0h4M6 14h2m4 0h6"/>
+</symbol>
 <symbol id="iconMeetingPanel" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14.5 4v16"/>
 </symbol>

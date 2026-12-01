@@ -90,6 +90,9 @@ module.exports = class MeetingPlugin extends Plugin {
         this.meetingOwner = plugin;
         ui.mountAllMeetingsTab(plugin, this);
       },
+      update() {
+        this.meetingRefresh?.();
+      },
       destroy() {
         try {
           this.meetingCleanup?.();
@@ -107,13 +110,19 @@ module.exports = class MeetingPlugin extends Plugin {
     element.setAttribute("data-menu", "true");
     element.setAttribute("aria-haspopup", "menu");
     element.setAttribute("aria-label", "会议录音");
-    element.setAttribute("title", "会议录音");
+    element.setAttribute("role", "button");
+    element.tabIndex = 0;
     element.dataset.state = "idle";
     element.innerHTML = `<span class="meeting-topbar__glyph"><svg><use href="#iconMeetingMic"></use></svg></span>
       <span class="meeting-topbar__recording" aria-hidden="true"><span class="meeting-topbar__ping"></span><span class="meeting-topbar__dot"></span></span>
       <span class="meeting-topbar__badge" aria-hidden="true"></span>`;
     element.addEventListener("click", () => {
       void this.openMenu(element);
+    });
+    element.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      if (!event.repeat) element.click();
     });
     this.button = this.addTopBar({
       element,
@@ -253,6 +262,19 @@ module.exports = class MeetingPlugin extends Plugin {
     const active = snapshot.meeting;
     const phase = snapshot.phase;
 
+    const recoveryIds = new Set();
+    for (const recovery of this.controller.pendingRecoveries || []) {
+      const id = recovery.meta?.docId;
+      if (!isBlockId(id) || recoveryIds.has(id)) continue;
+      recoveryIds.add(id);
+      const title = recent.find((item) => item.id === id)?.title || formatDate(recovery.startedAt) || "会议";
+      menu.addItem({
+        icon: "iconMeetingWarning",
+        label: `处理待恢复录音 · ${escapeHtml(title)}`,
+        click: () => this.openMeetingTab(id, title),
+      });
+    }
+    if (recoveryIds.size) menu.addSeparator();
     if (active && ["preparing", "recording", "paused", "saving", "error"].includes(phase)) {
       const status =
         phase === "paused"
@@ -287,7 +309,7 @@ module.exports = class MeetingPlugin extends Plugin {
       },
     });
 
-    const visible = recent.filter((item) => item.id !== active?.id).slice(0, 3);
+    const visible = recent.filter((item) => item.id !== active?.id && !recoveryIds.has(item.id)).slice(0, 3);
     if (visible.length) {
       menu.addSeparator();
       for (const item of visible) {
@@ -342,7 +364,7 @@ module.exports = class MeetingPlugin extends Plugin {
     else if (snapshot.pendingRecoveries) label = "有录音待恢复或归档";
     if (snapshot.meeting && phase === "recording") label += ` · ${snapshot.meeting.title}`;
     button.setAttribute("aria-label", label);
-    button.setAttribute("title", label);
+    button.removeAttribute("title");
   }
 
   openMeetingTab(docId, title = "会议") {
