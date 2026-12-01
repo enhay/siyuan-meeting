@@ -405,7 +405,7 @@
   padding: 10px 16px 32px;
 }
 .meeting-view > * { max-width: 960px; margin-left: auto; margin-right: auto; }
-.meeting-view--transcript { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+.meeting-view--transcript { display: flex; flex-direction: column; padding-bottom: 0; }
 .meeting-view--transcript > * { width: 100%; box-sizing: border-box; }
 .meeting-transcript-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 0 auto; padding-bottom: 8px; }
 .meeting-transcript-search { min-width: 110px; flex: 1 1 140px; }
@@ -413,7 +413,7 @@
 .meeting-search-count { min-width: 42px; font-size: 12px; color: var(--meeting-muted); font-variant-numeric: tabular-nums; }
 .meeting-transcript-tools [aria-pressed="true"] { background: var(--meeting-faint); border-color: var(--b3-theme-primary); }
 .meeting-player-section { flex: 0 0 auto; padding-bottom: 8px; }
-.meeting-transcript-reader { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 32px; scrollbar-gutter: stable; }
+.meeting-transcript-reader { flex: 1 0 0; min-height: 3lh; overflow: auto; padding-bottom: 32px; scrollbar-gutter: stable; }
 .meeting-transcript-native-editor { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .meeting-transcript-native-editor .protyle { height: 100%; }
 .meeting-transcript-text mark { background: var(--b3-card-warning-background); color: var(--b3-card-warning-color); border-radius: 2px; }
@@ -425,7 +425,7 @@
 .meeting-switcher button[data-state="recording"]::after,
 .meeting-switcher button[data-state="failed"]::after { content: ""; display: inline-block; width: 5px; height: 5px; margin-left: 4px; border-radius: 50%; background: var(--b3-theme-primary); vertical-align: middle; }
 .meeting-switcher button[data-state="failed"]::after { background: var(--b3-card-error-color); }
-.meeting-audio-section { flex: 0 1 auto; min-height: 0; overflow-y: auto; max-height: 42%; }
+.meeting-audio-section { flex: none; }
 .meeting-transcript-section { padding-top: 4px; }
 .meeting-task-feedback:empty { display: none; }
 .meeting-summary-content,
