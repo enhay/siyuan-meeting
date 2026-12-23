@@ -18,3 +18,5 @@ node --run test
 ```
 
 根目录 `index.js` 和 `index.css` 分别由 `src/main.js` + `src/*.js` 和 `src/styles.css` 生成，都是思源插件的入口文件；不要直接编辑它们。
+
+macOS 构建需要 Xcode Command Line Tools。运行 `node tools/build.cjs` 会生成通用可执行文件 `capture/um10s`，制作包含 macOS 支持的安装包时需保留该文件及执行权限。

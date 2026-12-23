@@ -1627,8 +1627,7 @@ class MeetingController {
     this.savedTimer = null;
     this.retryTimer = null;
     this.devices = [];
-    this.devicesResolve = null;
-    this.devicesTimer = null;
+    this.starting = false;
     this.archiving = false;
     this.realtimeWrite = Promise.resolve();
     this.savingPromise = null;
@@ -1809,6 +1808,7 @@ class MeetingController {
    */
   isBusy() {
     return (
+      this.starting ||
       this.isActive() ||
       this.state.phase === "saving" ||
       (this.state.phase === "error" && (this.state.hasStore || this.state.hasFrames))
@@ -1903,19 +1903,38 @@ class MeetingController {
     }
   }
 
-  async startRecording({ docId, online = false, deviceId = "" } = {}) {
-    if (this.isBusy()) {
-      throw new Error("已有会议在录音");
+  async startRecording({ docId, online = false, deviceId = "", fromUM10S = false } = {}) {
+    if (this.isBusy()) throw new Error("已有会议在录音");
+    // Reserve the recorder before device lookup and document creation. A manual
+    // start and a hardware start can otherwise both pass the idle check.
+    this.starting = true;
+    try {
+      let meeting;
+      if (fromUM10S) {
+        const { um10sDeviceId } = require("./um10s");
+        deviceId = um10sDeviceId(await this.getDevices(true));
+        if (this.shuttingDown) return;
+        meeting = await this.createMeeting();
+        online = this.prefs.mode === "online";
+      } else {
+        const doc = docId || this.state.meeting?.id;
+        if (!doc) throw new Error("请先新建或打开一个会议");
+        meeting = await meetingStore.getMeeting(doc);
+      }
+      await this.beginRecording({ meeting, online, deviceId, fromUM10S });
+    } finally {
+      this.starting = false;
+      if (!this.shuttingDown && !this.isBusy()) this.emit();
     }
-    const doc = docId || this.state.meeting?.id;
-    if (!doc) throw new Error("请先新建或打开一个会议");
-    let meeting = await meetingStore.getMeeting(doc);
+  }
+
+  async beginRecording({ meeting, online, deviceId, fromUM10S }) {
     if (!meeting.isMeeting) throw new Error("这篇文档不是会议文档");
     const hotwords = effectiveHotwords(this.prefs.hotwords, meeting);
     if (this.prefs.realtimeTranscription !== false) validateHotwords(hotwords, this.plugin.transcription.service());
 
     this.prefs.mode = online ? "online" : "offline";
-    this.prefs.deviceId = deviceId;
+    if (!fromUM10S) this.prefs.deviceId = deviceId;
     this.prefs.notebookId = meeting.notebookId;
 
     if (!meeting.segments) {
@@ -1934,6 +1953,7 @@ class MeetingController {
       }
     }
 
+    if (this.shuttingDown) return;
     this.setPrefs({});
     this.state.meeting = meeting;
     this.state.recordingId = crypto.randomUUID();
@@ -1967,6 +1987,7 @@ class MeetingController {
     this.hideFloat();
     this.emit();
     await meetingStore.markStatus(meeting.id, "recording").catch(() => {});
+    if (this.shuttingDown) return;
 
     try {
       await this.ensureCapture();
@@ -2073,24 +2094,11 @@ class MeetingController {
   async getDevices(force = false) {
     if (!force && this.devices.length) return this.devices.slice();
     try {
-      await this.ensureCapture();
-      const devicePromise = new Promise((resolve) => {
-        this.devicesResolve = resolve;
-        clearTimeout(this.devicesTimer);
-        this.devicesTimer = setTimeout(() => {
-          this.devicesResolve = null;
-          resolve([]);
-        }, 2500);
-      });
-      await this.execCapture("window.meetingDevices()");
-      const devices = await devicePromise;
-      this.devices = devices;
-      this.state.devices = devices;
+      this.devices = await this.execCapture("window.meetingDevices()");
+      this.state.devices = this.devices;
       this.emit();
-      return devices.slice();
+      return this.devices.slice();
     } catch {
-      this.devicesResolve = null;
-      clearTimeout(this.devicesTimer);
       return [];
     }
   }
@@ -2279,15 +2287,6 @@ class MeetingController {
     if (message.type === "ready") {
       this.resolveCaptureReady?.();
       this.resolveCaptureReady = null;
-      return;
-    }
-    if (message.type === "devices") {
-      this.devices = Array.isArray(message.devices) ? message.devices : [];
-      this.state.devices = this.devices;
-      this.devicesResolve?.(this.devices);
-      this.devicesResolve = null;
-      clearTimeout(this.devicesTimer);
-      this.emit();
       return;
     }
     if (message.type === "realtime-caption") {
@@ -2925,7 +2924,6 @@ class MeetingController {
     clearTimeout(this.floatTimer);
     clearTimeout(this.savedTimer);
     clearTimeout(this.retryTimer);
-    clearTimeout(this.devicesTimer);
     clearTimeout(this.stopTimer);
     if (this.capture && !this.capture.isDestroyed()) {
       if (this.state.phase === "recording" || this.state.phase === "paused" || this.state.phase === "preparing") {
@@ -3259,6 +3257,9 @@ module.exports = class MeetingPlugin extends Plugin {
     this.registerCommands();
     this.registerTranscriptClicks();
     this.registerNativeMeetingEntry();
+    if (process.platform === "darwin") {
+      this.closeUM10S = require("./um10s").listenUM10S(this, (message) => showMessage(message, 6000, "error"));
+    }
     this.recentMeetings = [];
     void meetingStore
       .listMeetings(12)
@@ -3635,6 +3636,7 @@ module.exports = class MeetingPlugin extends Plugin {
   }
 
   async onunload() {
+    this.closeUM10S?.();
     this.mobileView?.destroy();
     this.nativeMeetingEntryActive = false;
     if (this.onNativeMeetingEditor) {
@@ -7568,7 +7570,7 @@ function renderChrome(state, field, action) {
 
   const online = live ? snapshot.online : state.mode === "online";
   const deviceId = live ? snapshot.deviceId : state.micDeviceId;
-  const deviceName = state.devices.find((device) => device.deviceId === deviceId)?.label || "系统默认麦克风";
+  const deviceName = (live ? snapshot.devices : state.devices).find((device) => device.deviceId === deviceId)?.label || "系统默认麦克风";
   rootSetText(field("mode-label"), online ? "线上会议" : "线下会议");
   const source = `${online ? "麦克风 + 电脑声音" : "仅麦克风"} · ${deviceName}`;
   const capturing = live && ["recording", "paused"].includes(phase);
@@ -10251,6 +10253,67 @@ module.exports = {
   openSettings,
   safeMarkdown,
 };
+
+  },
+  "src/um10s.js": function (module, exports, require) {
+"use strict";
+
+const { spawn } = require("node:child_process");
+const path = require("node:path");
+const { createInterface } = require("node:readline");
+
+function um10sDeviceId(devices) {
+  const matches = devices.filter(({ deviceId, label }) =>
+    deviceId && deviceId !== "default" && deviceId !== "communications" && /^UM10S\b/i.test(label.trim()));
+  if (matches.length !== 1) throw new Error("请连接一支 UM10S 并允许思源访问麦克风");
+  return matches[0].deviceId;
+}
+
+function listenUM10S(plugin, onError) {
+  const binary = path.join(window.siyuan.config.system.dataDir, "plugins", plugin.name, "capture", "um10s");
+  const child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] });
+  const lines = createInterface({ input: child.stdout });
+  const controller = plugin.controller;
+  let waiting = false;
+  let closed = false;
+
+  function close() {
+    closed = true;
+    lines.close();
+    child.stdin.end();
+  }
+  function failed() {
+    if (closed) return;
+    close();
+    onError("UM10S 按键监听失败");
+  }
+  child.once("error", failed);
+  child.stdin.on("error", failed);
+  child.once("exit", failed);
+  lines.on("line", (line) => {
+    if (closed) return;
+    if (line === "error" || line === "disconnected") {
+      if (waiting || line === "error") onError("请检查 UM10S 连接");
+      waiting = false;
+    } else if (line === "double" && !waiting) {
+      const { phase } = controller.state;
+      if (phase === "recording" || phase === "paused") {
+        void controller.stop().catch((error) => onError(error.message));
+      } else if (!controller.isBusy()) {
+        waiting = true;
+        child.stdin.write("u");
+      }
+    } else if (line === "unmuted" && waiting) {
+      waiting = false;
+      void controller.startRecording({ fromUM10S: true }).catch((error) => {
+        if (!closed) onError(error.message);
+      });
+    }
+  });
+  return close;
+}
+
+module.exports = { listenUM10S, um10sDeviceId };
 
   },
   "src/util.js": function (module, exports, require) {

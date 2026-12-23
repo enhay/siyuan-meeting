@@ -36,6 +36,9 @@ module.exports = class MeetingPlugin extends Plugin {
     this.registerCommands();
     this.registerTranscriptClicks();
     this.registerNativeMeetingEntry();
+    if (process.platform === "darwin") {
+      this.closeUM10S = require("./um10s").listenUM10S(this, (message) => showMessage(message, 6000, "error"));
+    }
     this.recentMeetings = [];
     void meetingStore
       .listMeetings(12)
@@ -412,6 +415,7 @@ module.exports = class MeetingPlugin extends Plugin {
   }
 
   async onunload() {
+    this.closeUM10S?.();
     this.mobileView?.destroy();
     this.nativeMeetingEntryActive = false;
     if (this.onNativeMeetingEditor) {

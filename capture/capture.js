@@ -534,7 +534,7 @@ window.meetingPause = () => act("pause");
 window.meetingResume = () => act("resume");
 window.meetingStop = () => act("stop");
 window.meetingReconnect = () => act("reconnect");
-window.meetingDevices = () => devices().then((list) => send({ type: "devices", devices: list })).catch((error) => send({ type: "devices", devices: [], error: error.message }));
+window.meetingDevices = devices;
 
 navigator.mediaDevices?.addEventListener("devicechange", () => {
   if (["recording", "preparing"].includes(phase)) {

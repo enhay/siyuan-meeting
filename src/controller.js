@@ -158,8 +158,7 @@ class MeetingController {
     this.savedTimer = null;
     this.retryTimer = null;
     this.devices = [];
-    this.devicesResolve = null;
-    this.devicesTimer = null;
+    this.starting = false;
     this.archiving = false;
     this.realtimeWrite = Promise.resolve();
     this.savingPromise = null;
@@ -340,6 +339,7 @@ class MeetingController {
    */
   isBusy() {
     return (
+      this.starting ||
       this.isActive() ||
       this.state.phase === "saving" ||
       (this.state.phase === "error" && (this.state.hasStore || this.state.hasFrames))
@@ -434,19 +434,38 @@ class MeetingController {
     }
   }
 
-  async startRecording({ docId, online = false, deviceId = "" } = {}) {
-    if (this.isBusy()) {
-      throw new Error("已有会议在录音");
+  async startRecording({ docId, online = false, deviceId = "", fromUM10S = false } = {}) {
+    if (this.isBusy()) throw new Error("已有会议在录音");
+    // Reserve the recorder before device lookup and document creation. A manual
+    // start and a hardware start can otherwise both pass the idle check.
+    this.starting = true;
+    try {
+      let meeting;
+      if (fromUM10S) {
+        const { um10sDeviceId } = require("./um10s");
+        deviceId = um10sDeviceId(await this.getDevices(true));
+        if (this.shuttingDown) return;
+        meeting = await this.createMeeting();
+        online = this.prefs.mode === "online";
+      } else {
+        const doc = docId || this.state.meeting?.id;
+        if (!doc) throw new Error("请先新建或打开一个会议");
+        meeting = await meetingStore.getMeeting(doc);
+      }
+      await this.beginRecording({ meeting, online, deviceId, fromUM10S });
+    } finally {
+      this.starting = false;
+      if (!this.shuttingDown && !this.isBusy()) this.emit();
     }
-    const doc = docId || this.state.meeting?.id;
-    if (!doc) throw new Error("请先新建或打开一个会议");
-    let meeting = await meetingStore.getMeeting(doc);
+  }
+
+  async beginRecording({ meeting, online, deviceId, fromUM10S }) {
     if (!meeting.isMeeting) throw new Error("这篇文档不是会议文档");
     const hotwords = effectiveHotwords(this.prefs.hotwords, meeting);
     if (this.prefs.realtimeTranscription !== false) validateHotwords(hotwords, this.plugin.transcription.service());
 
     this.prefs.mode = online ? "online" : "offline";
-    this.prefs.deviceId = deviceId;
+    if (!fromUM10S) this.prefs.deviceId = deviceId;
     this.prefs.notebookId = meeting.notebookId;
 
     if (!meeting.segments) {
@@ -465,6 +484,7 @@ class MeetingController {
       }
     }
 
+    if (this.shuttingDown) return;
     this.setPrefs({});
     this.state.meeting = meeting;
     this.state.recordingId = crypto.randomUUID();
@@ -498,6 +518,7 @@ class MeetingController {
     this.hideFloat();
     this.emit();
     await meetingStore.markStatus(meeting.id, "recording").catch(() => {});
+    if (this.shuttingDown) return;
 
     try {
       await this.ensureCapture();
@@ -604,24 +625,11 @@ class MeetingController {
   async getDevices(force = false) {
     if (!force && this.devices.length) return this.devices.slice();
     try {
-      await this.ensureCapture();
-      const devicePromise = new Promise((resolve) => {
-        this.devicesResolve = resolve;
-        clearTimeout(this.devicesTimer);
-        this.devicesTimer = setTimeout(() => {
-          this.devicesResolve = null;
-          resolve([]);
-        }, 2500);
-      });
-      await this.execCapture("window.meetingDevices()");
-      const devices = await devicePromise;
-      this.devices = devices;
-      this.state.devices = devices;
+      this.devices = await this.execCapture("window.meetingDevices()");
+      this.state.devices = this.devices;
       this.emit();
-      return devices.slice();
+      return this.devices.slice();
     } catch {
-      this.devicesResolve = null;
-      clearTimeout(this.devicesTimer);
       return [];
     }
   }
@@ -810,15 +818,6 @@ class MeetingController {
     if (message.type === "ready") {
       this.resolveCaptureReady?.();
       this.resolveCaptureReady = null;
-      return;
-    }
-    if (message.type === "devices") {
-      this.devices = Array.isArray(message.devices) ? message.devices : [];
-      this.state.devices = this.devices;
-      this.devicesResolve?.(this.devices);
-      this.devicesResolve = null;
-      clearTimeout(this.devicesTimer);
-      this.emit();
       return;
     }
     if (message.type === "realtime-caption") {
@@ -1456,7 +1455,6 @@ class MeetingController {
     clearTimeout(this.floatTimer);
     clearTimeout(this.savedTimer);
     clearTimeout(this.retryTimer);
-    clearTimeout(this.devicesTimer);
     clearTimeout(this.stopTimer);
     if (this.capture && !this.capture.isDestroyed()) {
       if (this.state.phase === "recording" || this.state.phase === "paused" || this.state.phase === "preparing") {

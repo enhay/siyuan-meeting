@@ -1065,7 +1065,7 @@ function renderChrome(state, field, action) {
 
   const online = live ? snapshot.online : state.mode === "online";
   const deviceId = live ? snapshot.deviceId : state.micDeviceId;
-  const deviceName = state.devices.find((device) => device.deviceId === deviceId)?.label || "系统默认麦克风";
+  const deviceName = (live ? snapshot.devices : state.devices).find((device) => device.deviceId === deviceId)?.label || "系统默认麦克风";
   rootSetText(field("mode-label"), online ? "线上会议" : "线下会议");
   const source = `${online ? "麦克风 + 电脑声音" : "仅麦克风"} · ${deviceName}`;
   const capturing = live && ["recording", "paused"].includes(phase);
