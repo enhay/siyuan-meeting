@@ -102,27 +102,48 @@ async function importRecording(meeting, ticket) {
   return result;
 }
 
+function formatFileSize(bytes) {
+  const value = Number(bytes || 0);
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+  return `${value} B`;
+}
+
 function openImport(meeting, onImported = () => {}) {
   const dialog = new Dialog({ title: "添加已有录音", width: "480px", content: `
-    <div class="meeting-import">
-      <label>录音文件<input type="file" accept=".m4a,.mp3,.wav,audio/mp4,audio/mpeg,audio/wav"></label>
+    <div class="b3-dialog__content meeting-import">
+      <label class="meeting-import__picker">
+        <span class="meeting-import__label">录音文件</span>
+        <input class="meeting-import__input" type="file" accept=".m4a,.mp3,.wav,audio/mp4,audio/mpeg,audio/wav">
+        <span class="meeting-import__file" data-field="file-meta" hidden></span>
+      </label>
       <p class="meeting-import-hint">支持 M4A（含苹果语音备忘录）、MP3、WAV。原文件保留，转写在电脑端进行。</p>
-      <p role="status" aria-live="polite"></p>
+      <p class="meeting-import__status" role="status" aria-live="polite"></p>
       <div class="meeting-import__actions">
         <button type="button" class="b3-button b3-button--cancel" data-action="cancel">取消</button>
-        <button type="button" class="b3-button" data-action="import" disabled>添加到会议</button>
+        <button type="button" class="b3-button b3-button--text" data-action="import" disabled>添加到会议</button>
       </div>
     </div>` });
   const root = dialog.element.querySelector(".meeting-import");
   const input = root.querySelector("input");
+  const fileMeta = root.querySelector('[data-field="file-meta"]');
   const status = root.querySelector('[role="status"]');
   const button = root.querySelector('[data-action="import"]');
   const cancel = root.querySelector('[data-action="cancel"]');
   cancel.onclick = () => dialog.destroy();
   let ticket, busy = false;
   input.onchange = () => {
-    ticket = input.files[0] ? { file: input.files[0] } : null;
+    const file = input.files[0];
+    ticket = file ? { file } : null;
     button.disabled = !ticket;
+    if (file) {
+      fileMeta.textContent = `${file.name} · ${formatFileSize(file.size)}`;
+      fileMeta.hidden = false;
+    } else {
+      fileMeta.textContent = "";
+      fileMeta.hidden = true;
+    }
     status.textContent = "";
     delete status.dataset.state;
   };

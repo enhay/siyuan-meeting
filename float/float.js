@@ -181,7 +181,10 @@ function render() {
   body.classList.toggle("is-save-failed", Boolean(state.saveFailed));
 
   if (phase === "saving") {
-    message.replaceChildren(document.createTextNode("正在保存…"));
+    const spinner = document.createElement("span");
+    spinner.className = "message__spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    message.replaceChildren(spinner, document.createTextNode("正在保存…"));
     const hide = document.createElement("button");
     hide.type = "button";
     hide.textContent = "隐藏";

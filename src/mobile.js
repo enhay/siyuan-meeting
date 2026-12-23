@@ -12,6 +12,10 @@ function element(tag, text = "") {
   return node;
 }
 
+function mobileIcon(name) {
+  return `<svg class="meeting-icon" aria-hidden="true"><use href="#${name}"></use></svg>`;
+}
+
 function installMobile(plugin) {
   let dialog = null, importDialog = null, generation = 0;
   const close = () => { dialog?.destroy(); dialog = null; };
@@ -48,7 +52,9 @@ function installMobile(plugin) {
     root.classList.add("meeting-mobile--detail");
     const toolbar = element("div");
     toolbar.className = "meeting-mobile-toolbar";
-    const back = button("返回", list);
+    const back = button("", list);
+    back.className = "meeting-mobile-toolbar__back";
+    back.innerHTML = `${mobileIcon("iconMeetingBack")}<span>返回</span>`;
     back.setAttribute("aria-label", "返回会议列表");
     const edit = button("编辑", () => {
       if (selected.docs.length === 1) return openDocument(selected.docs[0].id);
@@ -57,15 +63,18 @@ function installMobile(plugin) {
       const rect = edit.getBoundingClientRect();
       menu.open({ x: rect.right, y: rect.bottom });
     });
+    edit.className = "meeting-mobile-toolbar__action";
     edit.disabled = true;
     edit.setAttribute("data-menu", "true");
-    const more = button("⋯", () => {
+    const more = button("", () => {
       const menu = new Menu("meeting-mobile-more");
       menu.addItem({ icon: "iconMeetingRefresh", label: "刷新会议", disabled: refreshing,
         click: () => void refresh().catch(report) });
       const rect = more.getBoundingClientRect();
       menu.open({ x: rect.right, y: rect.bottom });
     });
+    more.className = "meeting-mobile-toolbar__icon";
+    more.innerHTML = mobileIcon("iconMeetingMore");
     more.setAttribute("data-menu", "true");
     more.setAttribute("aria-haspopup", "menu");
     more.setAttribute("aria-label", "更多会议操作");
@@ -136,6 +145,7 @@ function installMobile(plugin) {
     }
     for (const tab of tabs) {
       tab.button = button(tab.label, () => selectTab(tab));
+      tab.button.className = "meeting-mobile-tab";
       tab.button.id = `meeting-${generation}-${tab.key}-tab`;
       tab.button.setAttribute("role", "tab");
       tab.panel = element("section");
@@ -167,13 +177,20 @@ function installMobile(plugin) {
     }, true);
     const recordings = element("details");
     recordings.className = "meeting-mobile-recordings";
-    const recordingCount = element("summary", "录音 · 0");
+    const recordingCount = element("summary");
+    recordingCount.className = "meeting-mobile-recordings__summary";
+    const recordingSummaryLabel = element("span", "录音 · 0");
+    recordingCount.append(recordingSummaryLabel);
+    recordingCount.insertAdjacentHTML("beforeend", mobileIcon("iconMeetingChevron"));
     const recordingList = element("div");
+    recordingList.className = "meeting-mobile-recordings__list";
     const add = button("添加录音", () => {
       importDialog = openImport(meeting, () => active() ? refresh() : undefined);
     });
+    add.className = "b3-button b3-button--outline meeting-mobile-add";
     add.disabled = true;
     const addHint = element("p", "这场会议仍在录音，请结束后再添加文件。");
+    addHint.className = "meeting-import-hint";
     recordings.append(recordingCount, add, recordingList);
     const player = element("div");
     player.className = "meeting-mobile-player";
@@ -191,7 +208,7 @@ function installMobile(plugin) {
         recordings.before(add);
       }
       recordings.hidden = !saved.recordings.length;
-      recordingCount.textContent = `录音 · ${saved.recordings.length}`;
+      recordingSummaryLabel.textContent = `录音 · ${saved.recordings.length}`;
       add.disabled = ["recording", "paused"].includes(meeting.status);
       recordingList.replaceChildren();
       if (add.disabled) add.after(addHint);
@@ -220,8 +237,10 @@ function installMobile(plugin) {
         recordingList.append(choose);
       }
     }
-    const loading = element("p", "加载中");
+    const loading = element("div");
+    loading.className = "meeting-mobile-status";
     loading.setAttribute("role", "status");
+    loading.innerHTML = '<span class="meeting-spinner" aria-hidden="true"></span><span>加载中…</span>';
     root.append(toolbar, loading);
     async function refresh() {
       if (refreshing) return;
@@ -267,10 +286,12 @@ function installMobile(plugin) {
     const { root, active } = shell("新建会议");
     const titleLabel = element("label", "会议名称");
     const title = element("input");
+    title.className = "b3-text-field";
     title.value = defaultMeetingTitle();
     titleLabel.append(title);
     const notebookLabel = element("label", "保存到笔记本");
     const notebook = element("select");
+    notebook.className = "b3-select";
     for (const item of api.notebooks()) {
       const option = element("option", item.name);
       option.value = item.id;
@@ -278,6 +299,10 @@ function installMobile(plugin) {
     }
     notebook.value = api.currentNotebookId();
     notebookLabel.append(notebook);
+    const actions = element("div");
+    actions.className = "meeting-mobile-actions";
+    const back = button("返回", list);
+    back.className = "b3-button b3-button--cancel";
     const submit = button("创建会议", async () => {
       submit.disabled = true;
       try {
@@ -285,29 +310,49 @@ function installMobile(plugin) {
         if (active()) await detail(meeting.id);
       } finally { submit.disabled = false; }
     });
-    root.append(titleLabel, notebookLabel, button("返回", list), submit);
+    submit.className = "b3-button b3-button--text";
+    actions.append(back, submit);
+    root.append(titleLabel, notebookLabel, actions);
   }
   async function list() {
     const { root, active } = shell("会议");
+    const head = element("div");
+    head.className = "meeting-mobile-list-head";
     const search = element("input");
+    search.className = "b3-text-field";
     search.type = "search";
     search.placeholder = "搜索会议";
     search.setAttribute("aria-label", "搜索会议标题");
-    const content = element("div", "正在读取会议…");
+    const createBtn = button("新建会议", create);
+    createBtn.className = "b3-button b3-button--text";
+    head.append(search, createBtn);
+    const content = element("div");
     content.className = "meeting-mobile-list";
-    root.append(button("新建会议", create), search, content);
+    content.innerHTML = '<div class="meeting-mobile-status" role="status"><span class="meeting-spinner" aria-hidden="true"></span><span>正在读取会议…</span></div>';
+    root.append(head, content);
     const meetings = await store.listMeetings(500);
     if (!active()) return;
     const render = () => {
       content.replaceChildren();
       const visible = meetings.filter((meeting) => meeting.title.toLowerCase().includes(search.value.trim().toLowerCase()));
       for (const meeting of visible) {
-        const row = button(meeting.title, () => detail(meeting.id));
+        const row = button("", () => detail(meeting.id));
+        row.className = "meeting-mobile-item";
+        const body = element("span");
+        body.className = "meeting-mobile-item__body";
         const date = formatDate(meeting.firstRecordedAt || meeting.startedAt || meeting.created);
-        row.append(element("small", [date, `${meeting.segments} 段录音`].filter(Boolean).join(" · ")));
+        const titleNode = element("span", meeting.title);
+        titleNode.className = "meeting-mobile-item__title";
+        body.append(titleNode, element("small", [date, `${meeting.segments} 段录音`].filter(Boolean).join(" · ")));
+        row.append(body);
+        row.insertAdjacentHTML("beforeend", mobileIcon("iconMeetingChevron"));
         content.append(row);
       }
-      if (!visible.length) content.append(element("p", meetings.length ? "没有匹配的会议" : "还没有会议，创建后即可添加已有录音。"));
+      if (!visible.length) {
+        const empty = element("p", meetings.length ? "没有匹配的会议" : "还没有会议，创建后即可添加已有录音。");
+        empty.className = "meeting-mobile-empty";
+        content.append(empty);
+      }
     };
     search.oninput = render;
     render();

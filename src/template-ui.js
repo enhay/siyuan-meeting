@@ -52,17 +52,19 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
   element.innerHTML = `
       <div class="meeting-template-manager__toolbar">
         <select class="b3-select" aria-label="管理的模板" data-field="templates"></select>
-        <button type="button" class="meeting-link" data-action="new">新建</button>
-        <button type="button" class="meeting-link" data-action="copy">复制</button>
-        <button type="button" class="meeting-link" data-action="delete">删除</button>
+        <div class="meeting-template-manager__toolbar-actions">
+          <button type="button" class="meeting-btn meeting-btn--small" data-action="new">新建</button>
+          <button type="button" class="meeting-btn meeting-btn--small" data-action="copy">复制</button>
+          <button type="button" class="meeting-btn meeting-btn--small meeting-template-manager__delete" data-action="delete">删除</button>
+        </div>
       </div>
-      <label class="meeting-template-manager__field">模板名称<input class="b3-text-field" name="name" autocomplete="off"></label>
-      <label class="meeting-template-manager__field">提示词<textarea class="b3-text-field" name="prompt" rows="4" placeholder="例如：重点整理已经确认的行动，保留负责人、期限和依赖。"></textarea></label>
-      <label class="meeting-template-manager__field">Markdown 模板<textarea class="b3-text-field meeting-template-manager__markdown" name="markdown" rows="9" placeholder="## 讨论要点&#10;&#10;## 行动清单&#10;&#10;## 待确认问题"></textarea></label>
+      <label class="meeting-template-manager__field"><span class="meeting-template-manager__label">模板名称</span><input class="b3-text-field" name="name" autocomplete="off"></label>
+      <label class="meeting-template-manager__field"><span class="meeting-template-manager__label">提示词</span><textarea class="b3-text-field" name="prompt" rows="4" placeholder="例如：重点整理已经确认的行动，保留负责人、期限和依赖。"></textarea></label>
+      <label class="meeting-template-manager__field"><span class="meeting-template-manager__label">Markdown 模板</span><textarea class="b3-text-field meeting-template-manager__markdown" name="markdown" rows="9" placeholder="## 讨论要点&#10;&#10;## 行动清单&#10;&#10;## 待确认问题"></textarea></label>
       <p class="meeting-settings__hint" data-field="hint"></p>
       <p class="meeting-inline-notice" data-field="notice"></p>
       <p class="meeting-template-manager__error" role="alert" data-field="error"></p>
-      <div class="meeting-confirm__actions"><button type="button" class="b3-button b3-button--cancel" data-action="close">关闭</button><button type="button" class="b3-button" data-action="save"></button></div>
+      <div class="meeting-confirm__actions"><button type="button" class="b3-button b3-button--cancel" data-action="close">关闭</button><button type="button" class="b3-button b3-button--text" data-action="save"></button></div>
     `;
   const field = (name) => element.querySelector(`[data-field="${name}"]`);
   const action = (name) => element.querySelector(`[data-action="${name}"]`);
@@ -87,10 +89,12 @@ function createTemplateManager({ store, selectedId = "general", onUse, onClose, 
       const label = input(name).parentElement;
       let display = label.querySelector("pre");
       if (!display) {
-        display = node("pre", "meeting-template-manager__preview");
+        display = node("pre", name === "markdown"
+          ? "meeting-template-manager__preview meeting-template-manager__markdown"
+          : "meeting-template-manager__preview");
         label.append(display);
       }
-      display.textContent = template[name];
+      display.textContent = template[name] || "（未填写）";
       input(name).hidden = builtin;
       display.hidden = !builtin;
     }

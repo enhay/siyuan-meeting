@@ -31,18 +31,18 @@ body.is-hovered .envelope {
   position: absolute;
   left: 0;
   right: 0;
-  height: 36px;
-  top: 28px;
+  height: 40px;
+  top: 24px;
   padding: 0 12px;
-  mask-image: linear-gradient(to bottom, transparent, black 3px);
+  mask-image: linear-gradient(to bottom, transparent, black 6px);
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
   font-size: 13px;
-  line-height: 18px;
+  line-height: 20px;
 }
 body.has-captions .captions { display: flex; }
-.caption { margin: 0; flex: 0 0 auto; }
+.caption { margin: 0; flex: 0 0 auto; overflow-wrap: anywhere; }
 .caption.is-notice { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .caption.is-pending { opacity: 0.6; }
 .caption-toggle[aria-pressed="true"] { background: var(--bar-control-fill); }
@@ -105,9 +105,11 @@ body.has-captions:not(.is-hovered) .handle-dots { visibility: hidden; }
   justify-content: center;
   flex: 0 0 auto;
   cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
   -webkit-app-region: no-drag;
 }
 .control:hover { background: var(--bar-control-fill); }
+.control:disabled { opacity: 0.4; cursor: default; pointer-events: none; }
 .control:focus-visible { outline: 2px solid var(--bar-accent); outline-offset: -2px; }
 .control svg { display: block; }
 
@@ -230,11 +232,23 @@ body.is-save-failed .message > button:hover { background: color-mix(in srgb, var
   font: inherit;
   padding: 3px 8px;
   cursor: pointer;
+  transition: background-color 120ms ease;
 }
 .message button:hover { background: var(--bar-control-fill-strong); }
+.message__spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid var(--bar-control-fill-strong);
+  border-top-color: var(--bar-content);
+  animation: float-spin 0.9s linear infinite;
+  flex: 0 0 auto;
+}
 
+@keyframes float-spin { to { transform: rotate(360deg); } }
 @keyframes dancing-stick { 0%, 100% { transform: scaleY(0.2); } 50% { transform: scaleY(1); } }
 @media (prefers-reduced-motion: reduce) {
-  .envelope { transition: none; }
+  .envelope, .control, .message button { transition: none; }
   .sticks .stick { animation: none; transform: scaleY(0.75); }
+  .message__spinner { animation: none; }
 }
