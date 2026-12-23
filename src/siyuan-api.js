@@ -158,7 +158,7 @@ async function listMeetingDocs(limit = 200, query = "", offset = 0) {
   // avoids false positives and, more importantly, avoids pulling the full
   // pre-meeting-notes attribute for every meeting in the list.
   // Rank a single matching block per meeting before paging. Search literal
-  // content only, never the IAL, recording placeholders or navigation links.
+  // content only, never the IAL, recording placeholders or transcription notices.
   const term = sqlString(query);
   const hits = query ? `JOIN (
     SELECT meeting, block, kind, excerpt FROM (
@@ -179,7 +179,7 @@ async function listMeetingDocs(limit = 200, query = "", offset = 0) {
       WHERE (x.type<>'d' OR x.id=roots.meeting)
         AND instr(lower(x.content),lower(${term}))>0
         AND NOT EXISTS (SELECT 1 FROM attributes skip WHERE skip.block_id=x.id
-          AND skip.name IN ('custom-meeting-navigation','custom-transcript-notice','custom-recording-id'))
+          AND (skip.name='custom-recording-id' OR (skip.name='custom-transcript-notice' AND skip.value='1')))
     ) WHERE priority=1
   ) hit ON hit.meeting=b.id` : "";
   const rows = await sql(

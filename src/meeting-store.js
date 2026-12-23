@@ -14,7 +14,6 @@ const {
 } = require("./util");
 
 const ATTR = {
-  navigation: "custom-meeting-navigation",
   id: "custom-meeting-id",
   started: "custom-meeting-started",
   firstRecorded: "custom-meeting-first-recorded",
@@ -28,15 +27,11 @@ const ATTR = {
   recordingIndex: "custom-recording-index",
   recordingStarted: "custom-recording-started",
   recordingData: "custom-recording-data",
-  recordingDuration: "custom-recording-duration",
-  recordingSampleRate: "custom-recording-sample-rate",
-  recordingChannels: "custom-recording-channels",
   recordingSource: "custom-recording-source",
   recordingName: "custom-recording-name",
   recordingFormat: "custom-recording-format",
   recordingAsset: "custom-recording-asset",
   recordingDeleted: "custom-recording-deleted",
-  recordingEvents: "custom-recording-events",
   recordingInterrupted: "custom-recording-interrupted",
   transcriptionStatus: "custom-recording-transcription-status",
   transcriptionError: "custom-recording-transcription-error",
@@ -59,9 +54,6 @@ const ATTR = {
   summaryTemplate: "custom-meeting-summary-template",
   summaryBasis: "custom-summary-basis",
   hotwordData: "custom-meeting-hotword-data",
-  hotwords: "custom-meeting-hotwords",
-  excludedHotwords: "custom-meeting-excluded-hotwords",
-  useGlobalHotwords: "custom-meeting-use-global-hotwords",
   realtimeHotwords: "custom-recording-realtime-hotwords",
   fileHotwords: "custom-recording-file-hotwords",
 };
@@ -133,9 +125,7 @@ function meetingFrom(row, attrs = {}) {
     preNotes: attrs[ATTR.preNotes] || "",
     isMeeting: Boolean(attrs[ATTR.id]),
     summaryTemplate: attrs[ATTR.summaryTemplate] || "general",
-    hotwords: parseHotwords(attrs[ATTR.hotwords]),
-    excludedHotwords: parseHotwords(attrs[ATTR.excludedHotwords]),
-    useGlobalHotwords: attrs[ATTR.useGlobalHotwords] !== "0",
+    hotwords: [], excludedHotwords: [], useGlobalHotwords: true,
   };
 }
 
@@ -147,23 +137,8 @@ async function ensureMeetingDirectory(notebookId) {
   return api.createDoc({ notebookId, title: "会议", markdown: "" });
 }
 
-// TODO(siyuan-meeting): retire navigation filtering once legacy meetings are migrated.
-function contentBlocks(blocks) {
-  return blocks.filter((block) => !block.attrs[ATTR.navigation]);
-}
-
 async function readBodyMarkdown(docId) {
-  let body = await api.getDocMarkdown(docId);
-  if (body.includes("((")) {
-    const blocks = await api.listBlocksWithAttr(docId);
-    if (blocks.some((block) => block.attrs[ATTR.navigation])) {
-      body = contentBlocks(blocks).map((block) => {
-        if (typeof block.markdown === "string") return block.markdown;
-        if (block.type === "p" && !block.content) return "";
-        throw new Error("无法完整读取会议正文，请重新打开会议后重试");
-      }).join("\n\n").trim();
-    }
-  }
+  const body = await api.getDocMarkdown(docId);
   return /^[\s\u200d]*$/u.test(body) ? "" : body;
 }
 
@@ -311,16 +286,6 @@ async function ensureSummaryDoc(meeting) {
   return { id, title };
 }
 
-function parseEvents(value) {
-  if (!value) return [];
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
 // Recording ids are known before audio archival. Keep the block id returned by
 // the write so live sentence batches do not depend on the SQL index catching up.
 const recordingBlocks = new Map();
@@ -332,11 +297,11 @@ async function recordingBlockId(transcriptId, recordingId) {
 
 async function ensureRecording(meeting, meta) {
   const key = `${meeting.id}:${meta.recordingId}`;
-  if (recordingBlocks.has(key)) return recordingBlocks.get(key);
+  if (recordingBlocks.has(key)) return recordingBlocks.get(key).id;
   const transcriptId = await ensureTranscriptDoc(meeting);
   const existing = await recordingBlockId(transcriptId, meta.recordingId);
   if (existing) {
-    recordingBlocks.set(key, existing);
+    recordingBlocks.set(key, { id: existing, transcriptId });
     return existing;
   }
   const id = new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "-" + randomUUID().slice(0, 7);
@@ -352,7 +317,7 @@ async function ensureRecording(meeting, meta) {
   };
   const ial = Object.entries(attrs).map(([key, value]) => `${key}="${escapeIal(value)}"`).join(" ");
   await api.prependMarkdownRaw(transcriptId, `录音正在保存，结束后可回听。\n{: ${ial}}\n`);
-  recordingBlocks.set(key, id);
+  recordingBlocks.set(key, { id, transcriptId });
   return id;
 }
 
@@ -394,26 +359,23 @@ async function readTranscriptData(meeting) {
   return {
     transcriptId: transcript.id,
     recordings: await recordingRows(transcript.id, blocks.filter(({ attrs }) => attrs[ATTR.recordingId])),
-    segments: transcriptRows(blocks.filter(({ attrs }) => Object.hasOwn(attrs, ATTR.transcriptStart))),
+    segments: transcriptRows(blocks),
   };
 }
 
-async function readRecordings(meeting) {
+async function readRecordings(meeting, recordingId) {
   const transcript = await findChild(meeting.id, "transcript");
-  if (!transcript) return { transcriptId: "", recordings: [] };
+  if (!transcript) return { transcriptId: "", recordings: [], count: 0 };
   const blocks = await api.listBlocksWithAttr(transcript.id, ATTR.recordingId);
-  return { transcriptId: transcript.id, recordings: await recordingRows(transcript.id, blocks) };
+  const selected = recordingId ? blocks.filter(({ attrs }) => attrs[ATTR.recordingId] === recordingId) : blocks;
+  return { transcriptId: transcript.id, recordings: await recordingRows(transcript.id, selected), count: blocks.length };
 }
 
 async function recordingRows(transcriptId, blocks) {
   const recordings = await Promise.all(blocks.map(async (block) => {
     const attrs = block.attrs;
-    const details = attrs[ATTR.recordingData] ? await loadData(block.id, "recording") : {
-      seconds: Number(attrs[ATTR.recordingDuration] || 0) || 0,
-      sampleRate: Number(attrs[ATTR.recordingSampleRate] || 0) || 0,
-      channels: attrs[ATTR.recordingSource] === "import" ? Number(attrs[ATTR.recordingChannels]) || 0 : Number(attrs[ATTR.recordingChannels] || 1) || 1,
-      events: parseEvents(attrs[ATTR.recordingEvents]),
-    };
+    const details = attrs[ATTR.recordingData] ? await loadData(block.id, "recording")
+      : { seconds: 0, sampleRate: 0, channels: 0, events: [] };
     const actualAsset = Object.hasOwn(block, "audioSrc") ? block.audioSrc : attrs[ATTR.recordingAsset];
     return {
       blockId: block.id,
@@ -422,6 +384,7 @@ async function recordingRows(transcriptId, blocks) {
       index: Number(attrs[ATTR.recordingIndex] || 0) || 0,
       startedAt: attrs[ATTR.recordingStarted] || "",
       ...details,
+      archiveComplete: Boolean(attrs[ATTR.recordingData] && attrs[ATTR.recordingAsset] === actualAsset && isAssetPath(actualAsset)),
       source: attrs[ATTR.recordingSource] || "",
       originalName: attrs[ATTR.recordingName] || "",
       format: attrs[ATTR.recordingFormat] || "",
@@ -433,7 +396,7 @@ async function recordingRows(transcriptId, blocks) {
       transcriptionError: attrs[ATTR.transcriptionError] || "",
       transcriptionIssue: attrs[ATTR.transcriptionIssue] || "",
       transcriptionFingerprint: attrs[ATTR.transcriptionFingerprint] || "",
-      gaps: attrs[ATTR.transcriptionGaps] === "file" ? await loadData(block.id, "gaps") : parseEvents(attrs[ATTR.transcriptionGaps]),
+      gaps: attrs[ATTR.transcriptionGaps] === "file" ? await loadData(block.id, "gaps") : [],
       realtimeEnabled: attrs[ATTR.realtimeEnabled] === "1",
       realtimeHotwords: parseHotwords(attrs[ATTR.realtimeHotwords]),
       fileHotwords: parseHotwords(attrs[ATTR.fileHotwords]),
@@ -443,10 +406,13 @@ async function recordingRows(transcriptId, blocks) {
   return recordings.filter((item) => item.recordingId).sort((a, b) => a.index - b.index);
 }
 
-async function deleteRecording(meeting, recordingId, { deleteTranscript = false } = {}) {
-  const { recordings } = await readRecordings(meeting);
+async function deleteRecording(meeting, recordingId, { deleteTranscript, expectedBlockId, expectedAssetPath, expectedFingerprint }) {
+  const { recordings } = await readRecordings(meeting, recordingId);
   const recording = recordings.find((item) => item.recordingId === recordingId);
   if (!recording || !recording.assetPath || recording.deleted) throw new Error("录音不存在或已经删除");
+  if (recording.blockId !== expectedBlockId || recording.assetPath !== expectedAssetPath) {
+    throw new Error("录音附件已变化，请重新确认删除");
+  }
   const refs = await api.sql(`SELECT block_id FROM assets WHERE path=${sqlString(recording.assetPath.split("?")[0])}`);
   if (refs.some((ref) => ref.block_id !== recording.blockId)) throw new Error("这份录音还被其他内容引用，请先移除其他引用");
   const absolute = await api.resolveAssetPath(recording.assetPath);
@@ -457,6 +423,7 @@ async function deleteRecording(meeting, recordingId, { deleteTranscript = false 
   const attrs = await api.getBlockAttrs(recording.blockId);
   if (deleteTranscript) {
     const blocks = await transcriptBlocks(meeting, recordingId);
+    if (blocksFingerprint(blocks) !== expectedFingerprint) throw new Error("转写已变化，请重新确认删除");
     await api.deleteBlocks(blocks.map((block) => block.id));
   }
   try {
@@ -476,12 +443,17 @@ async function deleteRecording(meeting, recordingId, { deleteTranscript = false 
 async function readTranscript(meeting) {
   const transcript = await findChild(meeting.id, "transcript");
   if (!transcript) return { transcriptId: "", segments: [] };
-  const blocks = await api.listBlocksWithAttr(transcript.id, ATTR.transcriptStart);
+  const blocks = await api.listBlocksWithAttr(transcript.id);
   return { transcriptId: transcript.id, segments: transcriptRows(blocks) };
 }
 
 function transcriptRows(blocks) {
+  const indices = new Map();
+  for (const { attrs } of blocks) {
+    if (attrs[ATTR.recordingId]) indices.set(attrs[ATTR.recordingId], Number(attrs[ATTR.recordingIndex]));
+  }
   return blocks
+    .filter(({ attrs }) => Object.hasOwn(attrs, ATTR.transcriptStart))
     .map((block) => {
       const attrs = block.attrs;
       return {
@@ -497,7 +469,7 @@ function transcriptRows(blocks) {
       };
     })
     .filter((item) => item.text.trim())
-    .sort((a, b) => a.startMs - b.startMs);
+    .sort((a, b) => (indices.get(a.recordingId) || 0) - (indices.get(b.recordingId) || 0) || a.startMs - b.startMs);
 }
 
 async function renameTranscriptSpeaker(meeting, oldLabel, nextLabel, targets) {
@@ -562,25 +534,25 @@ async function transcriptBlocks(meeting, recordingId) {
   return blocks.filter((block) => block.attrs[ATTR.transcriptRecording] === recordingId);
 }
 
+function updateDigest(hash, id, markdown) {
+  hash.update(JSON.stringify([id, markdown]));
+}
+
 function blocksFingerprint(blocks) {
   return sha256(JSON.stringify(blocks.map((block) => [block.id, block.markdown || block.content || ""]).sort((a, b) => a[0].localeCompare(b[0]))));
+}
+
+function orderedDigest(blocks) {
+  const hash = require("node:crypto").createHash("sha256");
+  for (const block of blocks) updateDigest(hash, block.id, block.markdown || block.content || "");
+  return hash.digest("hex");
 }
 
 async function transcriptFingerprint(meeting, recordingId) {
   return blocksFingerprint(await transcriptBlocks(meeting, recordingId));
 }
 
-async function writeTranscript(meeting, recordingId, segments, { append = false, expectedFingerprint } = {}) {
-  const transcriptId = await ensureTranscriptDoc(meeting);
-  const blocks = await api.listBlocksWithAttr(transcriptId);
-  const previous = blocks.filter(({ attrs }) => attrs[ATTR.transcriptRecording] === recordingId);
-  const savedFingerprint = blocks.find(({ attrs }) => attrs[ATTR.recordingId] === recordingId)?.attrs[ATTR.transcriptionFingerprint];
-  const preserveEditedFingerprint = append && previous.length && (!savedFingerprint || savedFingerprint !== blocksFingerprint(previous));
-  if (expectedFingerprint !== undefined && blocksFingerprint(previous) !== expectedFingerprint) {
-    const error = new Error("转写文字已被修改，已保留修改");
-    error.code = "TRANSCRIPT_CHANGED";
-    throw error;
-  }
+async function appendSentences(transcriptId, meeting, recordingId, segments) {
   const list = [...segments].sort((a, b) => a.startMs - b.startMs);
   const addedIds = [];
   try {
@@ -608,26 +580,6 @@ async function writeTranscript(meeting, recordingId, segments, { append = false,
     await api.deleteBlocks(addedIds).catch(() => {});
     throw error;
   }
-  if (!append) {
-    // Check the exact old blocks again before removing them: the native editor
-    // stays editable while a long recognition request is in progress.
-    const oldIds = new Set(previous.map((block) => block.id));
-    const current = (await transcriptBlocks(meeting, recordingId)).filter((block) => oldIds.has(block.id));
-    if (blocksFingerprint(current) !== blocksFingerprint(previous)) {
-      await api.deleteBlocks(addedIds);
-      const error = new Error("转写文字已被修改，已保留修改");
-      error.code = "TRANSCRIPT_CHANGED";
-      throw error;
-    }
-    await api.deleteBlocks(previous.map((block) => block.id));
-  }
-  // A generated fingerprint lets the confirmation distinguish edited text.
-  if (!preserveEditedFingerprint) {
-    await updateRecordingTranscription(meeting, recordingId, {
-      transcriptionFingerprint: await transcriptFingerprint(meeting, recordingId),
-    });
-  }
-  // The written rows match readTranscript, so a live view can append them.
   return list.map((segment, index) => ({
     blockId: addedIds[index],
     recordingId,
@@ -641,9 +593,65 @@ async function writeTranscript(meeting, recordingId, segments, { append = false,
   }));
 }
 
+// The recorder serializes batches. Keep only the digest of the generated
+// Markdown, never rescan the native document or bless a user's edits as generated.
+async function appendRealtime(meeting, recordingId, segments) {
+  const entry = recordingBlocks.get(`${meeting.id}:${recordingId}`);
+  const rows = await appendSentences(entry.transcriptId, meeting, recordingId, segments);
+  entry.digest ??= require("node:crypto").createHash("sha256");
+  for (const row of rows) updateDigest(entry.digest, row.blockId, transcriptLine(row));
+  return rows;
+}
+
+async function finishRealtime(meeting, recordingId) {
+  const entry = recordingBlocks.get(`${meeting.id}:${recordingId}`);
+  if (!entry?.digest) return "";
+  const digest = entry.digest.digest("hex");
+  delete entry.digest;
+  const blocks = await transcriptBlocks(meeting, recordingId);
+  return orderedDigest(blocks) === digest ? blocksFingerprint(blocks) : "";
+}
+
+async function writeTranscript(meeting, recordingId, segments, { append = false, expectedFingerprint } = {}) {
+  const transcriptId = await ensureTranscriptDoc(meeting);
+  const blocks = await api.listBlocksWithAttr(transcriptId);
+  const previous = blocks.filter(({ attrs }) => attrs[ATTR.transcriptRecording] === recordingId);
+  const savedFingerprint = blocks.find(({ attrs }) => attrs[ATTR.recordingId] === recordingId)?.attrs[ATTR.transcriptionFingerprint];
+  const preserveEditedFingerprint = append && previous.length && (!savedFingerprint || savedFingerprint !== blocksFingerprint(previous));
+  if (expectedFingerprint !== undefined && blocksFingerprint(previous) !== expectedFingerprint) {
+    const error = new Error("转写文字已被修改，已保留修改");
+    error.code = "TRANSCRIPT_CHANGED";
+    throw error;
+  }
+  if (!append && previous.length && !segments.length) {
+    throw new Error("识别结果为空，已保留已有转写");
+  }
+  const rows = await appendSentences(transcriptId, meeting, recordingId, segments);
+  if (!append) {
+    // Check the exact old blocks again before removing them: the native editor
+    // stays editable while a long recognition request is in progress.
+    const oldIds = new Set(previous.map((block) => block.id));
+    const current = (await transcriptBlocks(meeting, recordingId)).filter((block) => oldIds.has(block.id));
+    if (blocksFingerprint(current) !== blocksFingerprint(previous)) {
+      await api.deleteBlocks(rows.map((row) => row.blockId));
+      const error = new Error("转写文字已被修改，已保留修改");
+      error.code = "TRANSCRIPT_CHANGED";
+      throw error;
+    }
+    await api.deleteBlocks(previous.map((block) => block.id));
+  }
+  // A generated fingerprint lets the confirmation distinguish edited text.
+  if (!preserveEditedFingerprint) {
+    await updateRecordingTranscription(meeting, recordingId, {
+      transcriptionFingerprint: await transcriptFingerprint(meeting, recordingId),
+    });
+  }
+  return rows;
+}
+
 async function updateRecordingTranscription(meeting, recordingId, patch) {
   const key = `${meeting.id}:${recordingId}`;
-  let blockId = recordingBlocks.get(key);
+  let blockId = recordingBlocks.get(key)?.id;
   if (!blockId) {
     const transcript = await findChild(meeting.id, "transcript");
     if (transcript) blockId = await recordingBlockId(transcript.id, recordingId);
@@ -703,6 +711,8 @@ async function saveSummary(meeting, { markdown, sources = "", generatedAt = new 
     throw new Error("这场会议中有多份旧纪要。请先在思源中保留一份，再重新生成。");
   }
   const latest = summaries[0] || null;
+  // Capture the deletion set before checking the approved document revision.
+  const oldBlocks = latest && !receipt.docId ? await api.post("/api/block/getChildBlocks", { id: latest.id }) : [];
   const currentContent = latest ? (await readSummaryContent(latest.id)).trim() : "";
   const currentHash = latest ? sha256(currentContent) : "";
   const metadata = {
@@ -730,14 +740,10 @@ async function saveSummary(meeting, { markdown, sources = "", generatedAt = new 
 
   let target;
   let replaced = false;
-  let oldBlocks = [];
   if (!latest) {
     target = await ensureSummaryDoc(meeting);
   } else {
     target = { id: latest.id, title: latest.title };
-    // Capture the old block ids and append the new content first. If the
-    // append fails, the previous summary is still intact.
-    oldBlocks = contentBlocks(await api.listBlocksWithAttr(target.id));
     replaced = true;
   }
 
@@ -796,6 +802,8 @@ module.exports = {
   readTranscriptData,
   renameTranscriptSpeaker,
   writeTranscript,
+  appendRealtime,
+  finishRealtime,
   transcriptFingerprint,
   updateRecordingTranscription,
   readSummaries,
@@ -803,5 +811,4 @@ module.exports = {
   readBodyMarkdown,
   saveSummary,
   transcriptLine,
-  parseEvents,
 };

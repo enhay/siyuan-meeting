@@ -10,8 +10,9 @@ const meetingStore = require("./meeting-store");
 const api = require("./siyuan-api");
 const tencent = require("./tencent");
 const { effectiveHotwords, validateHotwords } = require("./hotwords");
-const { recover, finalizeInterrupted } = require("../capture/storage.cjs");
-const { clamp, isBlockId, isAssetPath } = require("./util");
+const { RecordingArchive } = require("./archive");
+const { atomicWrite } = require("../capture/storage.cjs");
+const { clamp, isBlockId } = require("./util");
 
 const FLOAT_WIDTH = 220;
 const FLOAT_HEIGHT = 46; // 38px controls and 4px insets.
@@ -23,8 +24,6 @@ const FLOAT_CAPTION_WIDTH = 360;
 const FLOAT_CAPTION_HEIGHT = 54;
 const FLOAT_SCREEN_MARGIN = 8;
 const ACTIVE_PHASES = new Set(["preparing", "recording", "paused"]);
-const PREF_KEY = "siyuan-meeting.prefs";
-const CURRENT_KEY = "siyuan-meeting.current";
 
 function readJson(file, fallback) {
   try {
@@ -36,15 +35,7 @@ function readJson(file, fallback) {
 
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.tmp`;
-  const fd = fs.openSync(temporary, "w", 0o600);
-  try {
-    fs.writeFileSync(fd, JSON.stringify(value, null, 2));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(temporary, file);
+  atomicWrite(file, JSON.stringify(value, null, 2));
 }
 
 class MeetingController {
@@ -140,9 +131,9 @@ class MeetingController {
       .slice(0, 16);
     this.storageRoot = path.join(this.userData, "siyuan-meeting", workspaceKey);
     this.preferencesPath = path.join(this.storageRoot, "preferences.json");
-    this.recordingRoot = path.join(this.storageRoot, "recordings");
+    this.archive = new RecordingArchive(path.join(this.storageRoot, "recordings"), (docId, recordingId) =>
+      this.state.meeting?.id === docId && this.state.recordingId !== recordingId && this.isBusy());
     this.peaksRoot = path.join(this.storageRoot, "peaks");
-    this.pendingArchivePath = path.join(this.storageRoot, "pending-archives.json");
     this.capture = null;
     this.captureReady = null;
     this.resolveCaptureReady = null;
@@ -150,7 +141,6 @@ class MeetingController {
     this.floatShouldShow = false;
     this.floatMoved = false;
     this.floatHovered = false;
-    this.floatTimer = null;
     this.savedTimer = null;
     this.retryTimer = null;
     this.devices = [];
@@ -187,7 +177,6 @@ class MeetingController {
       hasFrames: false,
       recordingId: "",
       lastSaved: null,
-      pendingRecoveries: 0,
     };
     this.prefs = {
       mode: "offline",
@@ -245,21 +234,9 @@ class MeetingController {
   }
 
   async init() {
-    let legacy = {};
-    try {
-      legacy = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
-    } catch {
-      // A browser preference is migrated only when it can be read.
-    }
-    const stored = { ...legacy, ...readJson(this.preferencesPath, {}) };
+    const stored = readJson(this.preferencesPath, {});
     for (const key of Object.keys(this.prefs)) {
       if (Object.hasOwn(stored, key)) this.prefs[key] = stored[key];
-    }
-    try {
-      writeJson(this.preferencesPath, this.prefs);
-      localStorage.removeItem(PREF_KEY);
-    } catch {
-      // Keep the legacy preference until its local replacement is saved.
     }
     this.state.online = this.prefs.mode === "online";
     this.state.deviceId = this.prefs.deviceId || "";
@@ -362,13 +339,8 @@ class MeetingController {
     // Keep the recording target stable when the user browses other meetings
     // while a recording is active. The active meeting owns the archive.
     this.selectedMeeting = meeting;
-    if (!this.isBusy() || this.state.meeting?.id === meeting?.id) {
+    if ((!this.isBusy() && !this.state.saveFailed) || this.state.meeting?.id === meeting?.id) {
       this.state.meeting = meeting;
-    }
-    try {
-      localStorage.setItem(CURRENT_KEY, meeting?.id || "");
-    } catch {
-      // storage may be unavailable
     }
     this.emit();
   }
@@ -463,12 +435,6 @@ class MeetingController {
     if (!meeting.segments) {
       try {
         const notes = await meetingStore.readBodyMarkdown(meeting.id);
-        try {
-          // Keep the full snapshot locally; the synced attribute is bounded.
-          localStorage.setItem(`siyuan-meeting.preNotes.${meeting.meetingId}`, notes);
-        } catch {
-          // storage may be unavailable
-        }
         const saved = await meetingStore.savePreNotes(meeting.id, notes);
         meeting = { ...meeting, preNotes: saved };
       } catch {
@@ -478,6 +444,10 @@ class MeetingController {
 
     if (this.shuttingDown) return;
     this.setPrefs({});
+    if (this.state.saveFailed && this.state.lastSaved) {
+      this.state.saveFailed = false;
+      this.refreshRecoveries({ emit: false });
+    }
     this.state.meeting = meeting;
     this.state.recordingId = crypto.randomUUID();
     this.state.realtimeNotice = "";
@@ -503,7 +473,6 @@ class MeetingController {
     this.state.hasFrames = false;
     this.floatMoved = false;
     this.lastTickAt = 0;
-    clearTimeout(this.floatTimer);
     clearTimeout(this.savedTimer);
     this.hideFloat();
     this.emit();
@@ -514,7 +483,7 @@ class MeetingController {
       await this.ensureCapture();
       await this.execCapture(
         `window.meetingStart(${JSON.stringify({
-          storage: path.join(this.recordingRoot, meeting.meetingId),
+          storage: path.join(this.archive.root, meeting.meetingId),
           online: Boolean(online),
           deviceId,
           realtime: {
@@ -819,6 +788,7 @@ class MeetingController {
             status: persisted.status, error: persisted.error,
           });
         }
+        if (message.final) return { ...persisted, recordingId: message.recordingId, realtimeEnabled: message.meta.realtimeEnabled };
       }).catch(() => {
         this.state.realtimeNotice = "实时转写尚未全部写入会议文档。";
         this.emit();
@@ -872,8 +842,12 @@ class MeetingController {
       this.systemNotice = "系统休眠导致录音暂停，请检查设备后继续。";
     }
     this.state.notice = this.systemNotice || message.notice || "";
-    this.state.hasStore = Boolean(message.hasStore);
-    this.state.hasFrames = Boolean(message.hasFrames);
+    // Capture keeps the closed store until the next start. A late state packet
+    // must not reacquire a recorder already released after successful archival.
+    if (message.phase !== "saved") {
+      this.state.hasStore = Boolean(message.hasStore);
+      this.state.hasFrames = Boolean(message.hasFrames);
+    }
     this.state.recordingId = message.recordingId || this.state.recordingId;
 
     const phaseChanged = this.lastCapturePhase !== message.phase;
@@ -901,25 +875,14 @@ class MeetingController {
     if (this.archiving) return;
     clearTimeout(this.stopTimer);
     this.archiving = true;
-    clearTimeout(this.floatTimer);
     this.state.phase = "saving";
     this.state.savingStage = "正在归档音频…";
     this.emit();
-    const meetingDocId = message.meta?.docId || this.state.meeting?.id || "";
-    const meeting =
-      this.state.meeting?.id === meetingDocId ? this.state.meeting : null;
-    const payload = {
-      file: message.file,
-      meta: message.meta || {},
-      seconds: Number(message.seconds || 0),
-      events: message.events || [],
-      meetingDocId,
-    };
-    if (payload.seconds < 0.1) {
+    const meeting = this.state.meeting?.id === message.meta.docId ? this.state.meeting : null;
+    if (message.seconds < 0.1) {
       // A failed start can leave a valid but empty WAV. Do not create an empty
       // audio block or leave it in the recovery queue.
-      if (message.file) this.markArchived(message.file);
-      if (message.file) this.removePendingArchive(message.file);
+      this.archive.markEmpty(message.dir);
       this.state.phase = "idle";
       this.state.savingStage = "";
       this.state.hasStore = false;
@@ -932,151 +895,42 @@ class MeetingController {
       this.emit();
       return;
     }
-    if (message.peaks) this.savePeaks(payload.meta.recordingId, message.peaks);
+    let result, final;
     try {
-      await this.realtimeWrite;
-      const result = await this.archiveSegment(payload);
-      this.state.phase = "saved";
-      this.state.savingStage = "";
-      this.state.saveFailed = false;
-      this.state.error = "";
-      this.state.needsAttention = "";
-      this.state.notice = "";
-      this.systemNotice = "";
-      this.state.savedAt = Date.now();
-      this.state.realtimeNotice = "";
-      this.state.realtimeConnected = false;
-      this.state.lastSaved = result;
-      if (!this.shuttingDown && meeting) {
-        void meetingStore.readRecordings(meeting).then(({ recordings }) => {
-          const recording = recordings.find((item) => item.recordingId === payload.meta.recordingId);
-          if (recording) return this.plugin.transcription.afterRecording(meeting, recording);
-        }).catch(() => {
-          this.state.realtimeNotice = "录音已保存，转写尚未完成；可在转写页手动继续。";
-          this.emit();
-        });
-      }
-      this.state.hasStore = false;
-      this.state.hasFrames = false;
-      if (meeting) {
-        meeting.segments = result.index;
-        this.state.meeting = { ...meeting, segments: result.index, status: "done" };
-      }
-      this.removePendingArchive(message.file);
-      this.refreshRecoveries({ emit: false });
-      this.floatTimer = setTimeout(() => this.hideFloat(), 3000);
-      clearTimeout(this.savedTimer);
-      this.savedTimer = setTimeout(() => {
-        if (this.state.phase === "saved") {
-          this.state.phase = "idle";
-          this.state.savingStage = "";
-          this.hideFloat();
-          this.emit();
-        }
-      }, 3000);
-      this.emit();
+      final = await this.realtimeWrite;
+      result = await this.archive.save(message.dir);
     } catch (error) {
       this.state.phase = "error";
       this.state.savingStage = "";
       this.state.saveFailed = true;
+      // The capture page has closed the WAV. An archive retry needs only its directory.
+      this.state.hasStore = false;
+      this.state.hasFrames = false;
       this.state.error = `音频已保存在本机，但归档到思源失败：${error.message}`;
       this.state.lastSaved = {
-        dir: message.dir,
         file: message.file,
-        seconds: Number(message.seconds || 0),
+        seconds: message.seconds,
+        dir: message.dir,
         error: error.message,
       };
-      this.addPendingArchive(payload, error.message);
+      this.archive.markFailed(message.dir);
       this.refreshRecoveries({ emit: false });
       this.showFloat();
       this.emit();
+      return;
     } finally {
       this.archiving = false;
     }
-  }
-
-  async archiveSegment({ file, meta, seconds, events, meetingDocId }) {
-    if (!meetingDocId) throw new Error("录音没有关联的会议文档");
-    if (!isBlockId(meetingDocId)) throw new Error("无法找到录音关联的会议，请重新打开会议");
-    const meeting = await meetingStore.getMeeting(meetingDocId);
-    if (!meeting.isMeeting) throw new Error("这篇文档不是会议，请从会议菜单打开");
-    // The local recording.json is the durable record. It may already contain
-    // an archived asset from an earlier failed attempt.
-    const diskMeta = this.recordingMeta(file);
-    meta = { ...diskMeta, ...meta };
-    const recordingId = meta.recordingId || path.basename(path.dirname(file)) || crypto.randomUUID();
-    const existing = await meetingStore.readRecordings(meeting);
-    const already = existing.recordings.find((item) => item.recordingId === recordingId);
-    if (already?.assetPath) {
-      // A retry after a crash may happen after the block was written but before
-      // the local "archived" marker. Do not create a duplicate audio block.
-      this.markArchived(file, already.assetPath || meta.asset);
-      return {
-        ...already,
-        dir: path.dirname(file),
-        file,
-        assetPath: already.assetPath,
-        seconds: Number(seconds || already.seconds || 0),
-        meetingDocId: meeting.id,
-      };
-    }
-    const baseName = path.basename(file);
-    let assetPath = isAssetPath(meta.asset) ? meta.asset : "";
-    if (!assetPath) {
-      const succMap = await api.insertLocalAssets([file], meeting.id);
-      assetPath = succMap[baseName] || Object.values(succMap)[0];
-      if (!assetPath) throw new Error("思源未能保存录音，已保留本机文件");
-      if (!isAssetPath(assetPath)) throw new Error("录音尚未保存到思源，已保留本机文件");
-      try {
-        this.persistRecordingMeta(file, { asset: assetPath });
-      } catch {
-        // The asset is usable even if the local audit file cannot be updated.
-      }
-    }
-    const requestedSegment = Number.isFinite(Number(meta.segmentNo)) ? Number(meta.segmentNo) : 0;
-    // Use the actual block count when the synced counter is stale, so two
-    // segments can never share the same display index.
-    const segmentNo = already ? Math.max(0, already.index - 1)
-      : Math.max(requestedSegment, existing.recordings.length);
-    const appended = await meetingStore.appendRecording(meeting, {
-      assetPath,
-      meta: { ...meta, recordingId, segmentNo, startedAt: meta.startedAt },
-      seconds,
-      events,
-    });
-    await meetingStore.setSegmentCount(meeting.id, appended.index);
-    await meetingStore.markStatus(meeting.id, "done");
-    this.markArchived(file, assetPath);
-    return {
-      ...appended,
-      dir: path.dirname(file),
-      file,
-      assetPath,
-      seconds,
-      meetingDocId: meeting.id,
-    };
-  }
-
-  recordingMeta(file) {
-    return readJson(path.join(path.dirname(file), "recording.json"), null) || {};
-  }
-
-  persistRecordingMeta(file, patch) {
-    const metaPath = path.join(path.dirname(file), "recording.json");
-    const existing = readJson(metaPath, null);
-    if (!existing) return null;
-    const merged = { ...existing, ...patch };
-    writeJson(metaPath, merged);
-    return merged;
-  }
-
-  markArchived(file, assetPath = "") {
-    try {
-      const patch = { archived: true };
-      if (isAssetPath(assetPath)) patch.asset = assetPath;
-      this.persistRecordingMeta(file, patch);
-    } catch {
-      // the local audit trail is best effort
+    this.finishArchive(result);
+    if (!this.shuttingDown && meeting && final?.recordingId === result.recordingId) {
+      void this.plugin.transcription.afterRecording(meeting, {
+        ...result, realtimeEnabled: final.realtimeEnabled, gaps: final.gaps,
+        transcriptionStatus: final.status, interrupted: message.meta.interrupted,
+      }).catch(() => {
+        if (this.state.recordingId !== result.recordingId) return;
+        this.state.realtimeNotice = "录音已保存，转写尚未完成；可在转写页手动继续。";
+        this.emit();
+      });
     }
   }
 
@@ -1090,125 +944,48 @@ class MeetingController {
   }
 
   readPeaks(recording) {
-    const candidates = [
-      path.join(this.peaksRoot, `${recording.recordingId}.json`),
-      path.join(recording.dir || "", "peaks.json"),
-    ];
-    for (const file of candidates) {
-      const value = readJson(file, null);
-      if (value?.points?.length) return value;
-    }
-    return null;
-  }
-
-  pendingArchives() {
-    return readJson(this.pendingArchivePath, []);
-  }
-
-  addPendingArchive(payload, error) {
-    const list = this.pendingArchives().filter((item) => item.file !== payload.file);
-    list.push({ ...payload, error, at: new Date().toISOString() });
-    try {
-      writeJson(this.pendingArchivePath, list);
-    } catch {
-      // local audio remains the source of truth
-    }
-  }
-
-  removePendingArchive(file) {
-    const list = this.pendingArchives().filter((item) => item.file !== file);
-    try {
-      writeJson(this.pendingArchivePath, list);
-    } catch {
-      // ignore
-    }
+    const value = readJson(path.join(this.peaksRoot, `${recording.recordingId}.json`), null);
+    return value?.points?.length ? value : null;
   }
 
   async retryPendingArchives() {
-    const list = this.pendingArchives();
-    if (!list.length) return;
-    const keep = [];
+    const failed = this.state.saveFailed && this.state.lastSaved;
+    const list = failed ? [failed] : this.pendingRecoveries.filter((item) => item.meta.retryArchive);
     for (const item of list) {
+      if (!failed && !this.pendingRecoveries.some((other) => other.dir === item.dir)) continue;
       try {
-        const result = await this.archiveSegment(item);
-        if (this.state.meeting?.id === item.meetingDocId) {
-          this.state.meeting = { ...this.state.meeting, segments: result.index, status: "done" };
-        }
-        if (!this.isBusy() && this.state.phase !== "saving") {
-          this.state.phase = "saved";
-          this.state.saveFailed = false;
-          this.state.error = "";
-          this.state.notice = "";
-          this.systemNotice = "";
-          this.state.lastSaved = result;
-          clearTimeout(this.savedTimer);
-          this.savedTimer = setTimeout(() => {
-            if (this.state.phase === "saved") {
-              this.state.phase = "idle";
-              this.emit();
-            }
-          }, 3000);
-        }
+        this.finishArchive(await this.archive.save(item.dir));
       } catch (error) {
-        keep.push({ ...item, error: error.message });
+        if (this.state.saveFailed && this.state.lastSaved?.dir === item.dir) {
+          this.state.error = `音频已保存在本机，但归档到思源失败：${error.message}`;
+          this.emit();
+        }
       }
     }
-    try {
-      writeJson(this.pendingArchivePath, keep);
-    } catch {
-      // ignore
-    }
-    this.refreshRecoveries({ emit: false });
-    this.emit();
   }
 
   activeRecordingDir() {
     if (!this.capture || this.capture.isDestroyed()) return "";
-    if (!["preparing", "recording", "paused"].includes(this.state.phase)) return "";
+    if (!this.isActive() && this.state.phase !== "saving") return "";
     const meetingId = this.state.meeting?.meetingId;
     const recordingId = this.state.recordingId;
     if (!meetingId || !recordingId) return "";
-    return path.join(this.recordingRoot, meetingId, recordingId);
-  }
-
-  scanRecoveries() {
-    try {
-      const activeDir = this.activeRecordingDir();
-      const pendingFiles = new Set(
-        this.pendingArchives().map((item) => (item.file ? path.resolve(item.file) : "")),
-      );
-      return recover(this.recordingRoot)
-        .filter((item) => {
-          if (!item.meta) return false;
-          if (item.dir === activeDir) return false;
-          if (this.dismissedRecoveries.has(item.dir)) return false;
-          if (item.file && pendingFiles.has(path.resolve(item.file))) return false;
-          return item.meta.phase !== "saved" || !item.meta.archived;
-        })
-        .map((item) => ({
-          ...item,
-          startedAt: item.meta.startedAt,
-          seconds: Number(item.seconds || 0),
-          interrupted: item.meta.phase !== "saved",
-        }));
-    } catch {
-      return [];
-    }
+    return path.join(this.archive.root, meetingId, recordingId);
   }
 
   refreshRecoveries({ emit = true } = {}) {
-    this.pendingRecoveries = this.scanRecoveries();
-    this.state.pendingRecoveries = this.pendingRecoveries.length;
+    const activeDir = this.activeRecordingDir();
+    const failedDir = this.state.saveFailed && this.state.lastSaved?.dir;
+    this.pendingRecoveries = this.archive.pending().filter(({ dir }) =>
+      dir !== activeDir && dir !== failedDir && !this.dismissedRecoveries.has(dir));
     if (emit) this.emit();
   }
 
   async recoverRecording(dir) {
     const item = this.pendingRecoveries.find((entry) => entry.dir === dir);
     if (!item) throw new Error("找不到待恢复的录音");
-    if (item.meta?.phase !== "saved") finalizeInterrupted(dir);
-    const repaired = recover(this.recordingRoot).find((entry) => entry.dir === dir);
-    if (!repaired) throw new Error("恢复后无法读取录音文件");
-    if (repaired.meta.realtimeEnabled) {
+    const repaired = item.meta.phase !== "saved" ? this.archive.repair(dir) : item;
+    if (item.interrupted && repaired.meta.realtimeEnabled) {
       const meeting = await meetingStore.getMeeting(repaired.meta.docId);
       const gaps = Array.isArray(repaired.meta.realtimeGaps) ? [...repaired.meta.realtimeGaps] : [];
       const through = Number(repaired.meta.realtimeThroughMs || 0);
@@ -1223,17 +1000,27 @@ class MeetingController {
         this.state.realtimeNotice = "已保留录音，转写恢复未完成；请手动重新转写。";
       });
     }
-    const result = await this.archiveSegment({
-      file: repaired.file,
-      meta: { ...repaired.meta, interrupted: Boolean(item.interrupted) },
-      seconds: repaired.seconds,
-      events: repaired.meta.events || [],
-      meetingDocId: repaired.meta.docId,
-    });
-    this.refreshRecoveries({ emit: false });
-    if (!this.isBusy() && this.state.phase !== "saving") {
+    const result = await this.archive.save(dir);
+    this.finishArchive(result);
+    return result;
+  }
+
+  finishArchive(result) {
+    if (result.peaks) this.savePeaks(result.recordingId, result.peaks);
+    const current = (this.state.phase === "saving" && this.state.recordingId === result.recordingId) ||
+      (this.state.saveFailed && this.state.lastSaved?.dir === result.dir);
+    if (current || (!this.isBusy() && !this.state.saveFailed)) {
+      if (this.state.meeting?.id === result.meetingDocId) {
+        this.state.meeting = { ...this.state.meeting, segments: result.segmentCount, status: "done" };
+      }
+      this.state.hasStore = false;
+      this.state.hasFrames = false;
       this.state.phase = "saved";
       this.state.savedAt = Date.now();
+      this.state.savingStage = "";
+      this.state.needsAttention = "";
+      this.state.realtimeNotice = "";
+      this.state.realtimeConnected = false;
       this.state.lastSaved = result;
       this.state.saveFailed = false;
       this.state.error = "";
@@ -1243,12 +1030,13 @@ class MeetingController {
       this.savedTimer = setTimeout(() => {
         if (this.state.phase === "saved") {
           this.state.phase = "idle";
+          this.hideFloat();
           this.emit();
         }
       }, 3000);
     }
+    this.pendingRecoveries = this.pendingRecoveries.filter((item) => item.dir !== result.dir);
     this.emit();
-    return result;
   }
 
   async dismissRecovery(dir) {
@@ -1433,7 +1221,6 @@ class MeetingController {
   async shutdown() {
     this.shuttingDown = true;
     this.floatThemeObserver?.disconnect();
-    clearTimeout(this.floatTimer);
     clearTimeout(this.savedTimer);
     clearTimeout(this.retryTimer);
     clearTimeout(this.stopTimer);

@@ -49,12 +49,7 @@ const RECORDING_ICON =
 function loadUiState(docId) {
   try {
     const value = JSON.parse(localStorage.getItem(`siyuan-meeting.ui.${docId}`) || "{}");
-    // Migrate the old side-panel "recordings" view to the transcript view.
-    const view = MEETING_VIEWS.includes(value.view)
-      ? value.view
-      : value.view === "recordings"
-        ? "transcript"
-        : "";
+    const view = MEETING_VIEWS.includes(value.view) ? value.view : "";
     return { view };
   } catch {
     return { view: "" };
@@ -493,6 +488,11 @@ function mountMeetingTab(plugin, tab) {
     meeting: null,
     recordings: [],
     transcript: [],
+    sentences: [],
+    transcriptId: "",
+    transcriptBlocks: new Set(),
+    transcriptRevision: 0,
+    materialRevision: 0,
     transcriptionRequests: new Map(),
     summaries: [],
     summaryDocId: "",
@@ -507,7 +507,7 @@ function mountMeetingTab(plugin, tab) {
     summarySelectedIds: null,
     summaryTemplateId: "general",
     summaryTemplateSaving: false,
-    summaryBasisInitialized: "",
+    summaryScopeInitialized: false,
     summaryAbort: null,
     summaryPopoverOpen: false,
     material: null,
@@ -583,12 +583,20 @@ function mountMeetingTab(plugin, tab) {
     if (state.destroyed) return;
     const previous = state.snapshot;
     state.snapshot = snapshot;
-    if (snapshot.meeting?.id === docId && state.meeting && snapshot.meeting.firstRecordedAt) {
-      state.meeting.firstRecordedAt = snapshot.meeting.firstRecordedAt;
+    if (snapshot.meeting?.id === docId && state.meeting) {
+      if (snapshot.phase === "preparing" && previous.phase !== "preparing") {
+        state.meeting.preNotes = snapshot.meeting.preNotes;
+        state.materialDirty = true;
+      }
+      if (snapshot.meeting.firstRecordedAt) state.meeting.firstRecordedAt = snapshot.meeting.firstRecordedAt;
     }
     rerenderChrome();
     if (state.meeting && previous.phase !== snapshot.phase) {
       renderMeetingView(state);
+    } else if (state.meeting && snapshot.meeting?.id === docId &&
+        (previous.realtimeConnected !== snapshot.realtimeConnected || previous.realtimeNotice !== snapshot.realtimeNotice) &&
+        resolveMeetingView(state) === "transcript" && !state.transcriptEditing) {
+      renderTranscriptView(state);
     }
     if (
       snapshot.phase === "saved" &&
@@ -646,7 +654,7 @@ function mountMeetingTab(plugin, tab) {
   onCleanup(() => plugin.controller.seekEmitter.off("seek", onSeek));
 
   const unsubscribeTranscription = plugin.transcription.subscribe((event) => {
-    if (state.destroyed || event.meetingId !== docId) return;
+    if (state.destroyed || !state.meeting || event.meetingId !== docId) return;
     const recording = state.recordings.find((item) => item.recordingId === event.recordingId);
     if (recording) {
       recording.transcriptionStatus = event.status;
@@ -658,21 +666,35 @@ function mountMeetingTab(plugin, tab) {
     // reread only when the recording segment's state settles.
     if (event.status === "recording" && recording) {
       if (!event.appended?.length) return;
-      const known = new Set(state.transcript.map((item) => item.blockId));
-      state.transcript = [...state.transcript, ...event.appended.filter((item) => !known.has(item.blockId))]
-        .sort((a, b) => a.startMs - b.startMs);
+      const added = event.appended.filter((segment) => !state.transcriptBlocks.has(segment.blockId));
+      if (!added.length) return;
+      ++state.transcriptRevision;
+      const last = state.transcript.at(-1);
+      const ordered = (!last || last.recordingId !== recording.recordingId || last.startMs <= added[0].startMs) &&
+        added.every((item, index) => !index || item.startMs >= added[index - 1].startMs);
+      if (!ordered) {
+        refreshTranscriptView();
+        return;
+      }
+      state.transcript.push(...added);
+      state.sentences.push(...added.filter((segment) => !segment.notice));
+      for (const segment of added) state.transcriptBlocks.add(segment.blockId);
       state.materialDirty = true;
-      if (resolveMeetingView(state) === "transcript" && !state.transcriptEditing) renderTranscriptView(state);
+      if (resolveMeetingView(state) === "transcript" && !state.transcriptEditing) {
+        if (state.appendLiveRows && state.snapshot.recordingId === event.recordingId) {
+          state.appendLiveRows(added);
+          if (state.transcriptQuery.trim()) updateTranscriptSearch(state);
+          else if (state.followLive) scrollTranscriptTo(state, reader.scrollHeight);
+        } else {
+          renderTranscriptView(state);
+        }
+      }
       if (resolveMeetingView(state) === "summary") void safeRefreshMaterial(state);
       renderViewStatus(state);
       return;
     }
     state.materialDirty = true;
-    void refreshTranscriptData(state).then((data) => {
-      if (state.destroyed) return;
-      if (resolveMeetingView(state) === "transcript") renderTranscriptView(state);
-      if (resolveMeetingView(state) === "summary") void safeRefreshMaterial(state, data);
-    }).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
+    refreshTranscriptView();
   });
   onCleanup(unsubscribeTranscription);
   onCleanup(plugin.summaryTemplates.subscribe(() => {
@@ -684,6 +706,7 @@ function mountMeetingTab(plugin, tab) {
     if (document.activeElement === titleInput) return;
     try {
       const info = await api.getBlockInfo(docId);
+      if (state.destroyed) return;
       const title = String(info?.rootTitle || info?.title || "").trim();
       if (!title || title === state.meeting.title) return;
       state.meeting.title = title;
@@ -718,9 +741,19 @@ function mountMeetingTab(plugin, tab) {
       // Some rename events do not carry the title/id; verify against the doc.
       if (!renamedId || renamedId === docId) refreshTitleFromServer();
     }
-    if (cmd === "transactions") {
-      markMaterialDirty();
-      refreshNativeTranscript();
+    if (cmd !== "transactions" || !Array.isArray(payload.data)) return;
+    for (const transaction of payload.data) {
+      if (!Array.isArray(transaction.doOperations)) continue;
+      for (const op of transaction.doOperations) {
+        const ids = [op.id, op.parentID, op.previousID, op.nextID, op.rootID].filter(Boolean);
+        // Live batches arrive from the recorder with the actual persisted rows.
+        if (ids.some((id) => id === state.transcriptId || state.transcriptBlocks.has(id) ||
+            state.recordings.some((item) => item.blockId === id))) {
+          if (!isLiveTranscript(state)) refreshNativeTranscript();
+        } else if (ids.some((id) => id === docId || (isBlockId(id) && editorElement.querySelector(`[data-node-id="${id}"]`)))) {
+          markMaterialDirty();
+        }
+      }
     }
   };
   plugin.eventBus.on("ws-main", onWs);
@@ -852,7 +885,7 @@ function mountMeetingTab(plugin, tab) {
     state.transcriptScrollTop = reader.scrollTop;
   });
   const openTranscriptSearch = () => {
-    if (state.transcriptEditing || !visibleTranscript(state).length) return;
+    if (state.transcriptEditing || !state.sentences.length) return;
     state.transcriptSearchOpen = true;
     renderTranscriptTools(state);
     const input = field("transcript-search");
@@ -863,7 +896,7 @@ function mountMeetingTab(plugin, tab) {
     state.transcriptSearchOpen = false;
     field("transcript-search").value = state.transcriptQuery = "";
     state.activeMatch = -1;
-    renderTranscript(state);
+    updateTranscriptSearch(state);
     reader.focus();
   };
   state.toggleTranscriptSearch = () => {
@@ -871,13 +904,15 @@ function mountMeetingTab(plugin, tab) {
     else openTranscriptSearch();
   };
   field("transcript-search").addEventListener("input", (event) => {
+    if (event.isComposing) return;
     state.transcriptQuery = event.target.value;
     state.activeMatch = -1;
     if (state.transcriptQuery.trim()) state.followPlayback = state.followLive = false;
-    renderTranscript(state);
+    updateTranscriptSearch(state);
     navigateTranscriptMatch(state, 0);
   });
   field("transcript-search").addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
     if (event.key === "Enter") {
       event.preventDefault();
       navigateTranscriptMatch(state, event.shiftKey ? -1 : 1);
@@ -900,7 +935,7 @@ function mountMeetingTab(plugin, tab) {
     else updatePlaybackTranscript(state, true);
   };
   reader.addEventListener("contextmenu", (event) => {
-    if (!visibleTranscript(state).length || state.transcriptEditing) return;
+    if (!state.sentences.length || state.transcriptEditing) return;
     event.preventDefault();
     openTranscriptMenu(state, event, reader);
   });
@@ -932,7 +967,7 @@ function mountMeetingTab(plugin, tab) {
       openTranscriptSearch();
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" &&
         !event.target.closest('input, select, textarea, [contenteditable="true"]') &&
-        visibleTranscript(state).length) {
+        state.sentences.length) {
       const section = root.querySelector('[data-section="transcript"]');
       const selection = window.getSelection?.();
       if (section && selection) {
@@ -961,7 +996,7 @@ function mountMeetingTab(plugin, tab) {
         return;
       }
       if (target === "transcript" && current === "transcript" && !isLiveTranscript(state) &&
-          (state.transcriptEditing || state.transcript.length > 0)) {
+          (state.transcriptEditing || state.sentences.length > 0)) {
         void toggleTranscriptEditor(state);
         return;
       }
@@ -1013,9 +1048,14 @@ function mountMeetingTab(plugin, tab) {
       void safeRefreshMaterial(state);
     }
   }, 500);
+  function refreshTranscriptView() {
+    void refreshTranscriptData(state).then((data) => {
+      if (data && !state.destroyed && resolveMeetingView(state) === "summary") void safeRefreshMaterial(state);
+    }).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
+  }
   const refreshNativeTranscript = debounce(() => {
-    if (state.destroyed || !state.meeting || state.transcriptEditing) return;
-    void refreshTranscriptData(state).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
+    if (state.destroyed || !state.meeting || state.transcriptEditing || isLiveTranscript(state)) return;
+    refreshTranscriptView();
   }, 500);
   onCleanup(() => refreshNativeTranscript.cancel());
 
@@ -1024,6 +1064,7 @@ function mountMeetingTab(plugin, tab) {
   async function initialize() {
     try {
       state.meeting = await meetingStore.getMeeting(docId);
+      if (state.destroyed) return;
       state.summaryTemplateId = state.meeting.summaryTemplate || "general";
       plugin.controller.selectMeeting(state.meeting);
       titleInput.value = state.meeting.title || "";
@@ -1051,16 +1092,20 @@ function mountMeetingTab(plugin, tab) {
         wysiwyg.addEventListener("input", markMaterialDirty);
         onCleanup(() => wysiwyg.removeEventListener("input", markMaterialDirty));
       }
-      const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
-      await safeRefreshMaterial(state, data);
+      await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
+      if (state.destroyed) return;
+      await safeRefreshMaterial(state);
+      if (state.destroyed) return;
       // Opening notes must still work if the capture window is unavailable.
       await loadDevices(state).catch((error) => console.warn("[siyuan-meeting] microphone list", error));
+      if (state.destroyed) return;
       renderChrome(state, field, action);
       renderMeetingView(state);
       renderBanners(state);
       ready = true;
       if (pendingHit) tab.meetingHit(pendingHit);
       await plugin.transcription.resumePending(state.meeting);
+      if (state.destroyed) return;
       const pendingSeek = plugin.controller.consumeSeek(docId);
       if (pendingSeek) {
         await applySeekToMeeting(state, pendingSeek).catch((error) =>
@@ -1068,6 +1113,7 @@ function mountMeetingTab(plugin, tab) {
         );
       }
     } catch (error) {
+      if (state.destroyed) return;
       showMessage(`打开会议失败：${error.message}`, 8000, "error");
       renderFatal(state, error);
     }
@@ -1085,7 +1131,7 @@ function mountMeetingTab(plugin, tab) {
     state.player?.stopScan?.();
     state.player?.spectrumView?.dispose();
     state.meter?.dispose();
-    clearTimeout(state.searchTimer);
+    markMaterialDirty.cancel();
     state.waveObserver?.disconnect();
     try {
       state.audio.pause();
@@ -1135,6 +1181,7 @@ async function renameFromInput(state, input) {
 
 async function loadDevices(state, select) {
   const devices = await state.controller.getDevices(true);
+  if (state.destroyed) return;
   state.devices = devices;
   if (state.micDeviceId && !devices.some((item) => item.deviceId === state.micDeviceId)) {
     state.micDeviceId = "";
@@ -1189,9 +1236,9 @@ function renderChrome(state, field, action) {
   state.root.dataset.theme = state.controller.isDark() ? "dark" : "light";
   const anotherActive = state.controller.isBusy() && !activeHere;
   state.root.dataset.phase = activeHere ? phase : anotherActive ? "blocked" : "idle";
-  state.root.classList.toggle("is-active", activeHere && ["preparing", "recording", "paused", "saving", "error"].includes(phase));
-
-  const live = activeHere && ["preparing", "recording", "paused", "saving", "error"].includes(phase);
+  const live = activeHere && (["preparing", "recording", "paused", "saving"].includes(phase) ||
+    (phase === "error" && (snapshot.hasStore || snapshot.hasFrames)));
+  state.root.classList.toggle("is-active", live);
   const setup = state.root.querySelector(".meeting-controlbar__setup");
   const liveBar = state.root.querySelector(".meeting-controlbar__live");
   setup.hidden = live;
@@ -1313,7 +1360,7 @@ function renderViewSwitcher(state) {
   const views = visibleMeetingViews({
     live,
     hasRecordings: available.length > 0,
-    hasTranscript: visibleTranscript(state).length > 0,
+    hasTranscript: state.sentences.length > 0,
     hasSummary: state.summaries.length > 0,
     hasNotes: state.hasNotes,
     summaryBusy: state.summaryGenerating || state.summarySaving,
@@ -1329,7 +1376,7 @@ function renderViewSwitcher(state) {
   const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
   const summaryActive = current === "summary";
   const transcriptActive = current === "transcript";
-  const canEditTranscript = transcriptActive && !live && (state.transcriptEditing || state.transcript.length > 0);
+  const canEditTranscript = transcriptActive && !live && (state.transcriptEditing || state.sentences.length > 0);
 
   if (summaryTab) {
     summaryTab.hidden = !views.includes("summary");
@@ -1402,10 +1449,10 @@ function openViewTabMenu(state, view, event) {
     menu.addItem({
       icon: "iconMeetingCopy",
       label: "复制全部转写",
-      disabled: !visibleTranscript(state).length,
+      disabled: !state.sentences.length,
       click: () => void copyTranscriptText(state),
     });
-    if (!isLiveTranscript(state) && (state.transcriptEditing || state.transcript.length > 0)) {
+    if (!isLiveTranscript(state) && (state.transcriptEditing || state.sentences.length > 0)) {
       menu.addItem({
         icon: "iconMeetingEdit",
         label: state.transcriptEditing ? "完成编辑" : "编辑转写",
@@ -1508,10 +1555,11 @@ function renderBanners(state) {
   if (snapshot.saveFailed && snapshot.meeting?.id === state.docId) {
     const banner = h("div", "meeting-banner meeting-banner--error");
     banner.innerHTML = `${icon("iconMeetingWarning")}<span>${escapeHtml(snapshot.error || "保存失败")}</span>`;
-    const retry = h("button", "meeting-banner__action", "重试归档");
+    const retry = h("button", "meeting-banner__action", snapshot.lastSaved ? "重试归档" : "重试保存");
     retry.onclick = async () => {
       retry.disabled = true;
-      await state.controller.retryPendingArchives();
+      if (snapshot.lastSaved) await state.controller.retryPendingArchives();
+      else await state.controller.stop();
       await refreshAfterSave(state);
       retry.disabled = false;
     };
@@ -1675,7 +1723,7 @@ async function applySeekToMeeting(state, seek) {
     return;
   }
   if (!state.recordings.some((item) => item.recordingId === seek.recordingId)) {
-    await refreshRecordings(state);
+    await refreshTranscriptData(state);
   }
   if (!state.recordings.some((item) => item.recordingId === seek.recordingId)) return;
   if (state.transcriptEditing) {
@@ -1703,14 +1751,13 @@ async function applySeekToMeeting(state, seek) {
 }
 
 async function refreshTranscriptData(state) {
+  const revision = ++state.transcriptRevision;
   const data = await meetingStore.readTranscriptData(state.meeting);
+  if (state.destroyed || revision !== state.transcriptRevision) return;
+  state.transcriptId = data.transcriptId;
   applyRecordings(state, data.recordings);
   applyTranscript(state, data.segments);
   return data;
-}
-
-async function refreshRecordings(state) {
-  applyRecordings(state, (await meetingStore.readRecordings(state.meeting)).recordings);
 }
 
 function applyRecordings(state, recordings) {
@@ -1729,12 +1776,11 @@ function applyRecordings(state, recordings) {
   renderViewStatus(state);
 }
 
-async function refreshTranscript(state) {
-  applyTranscript(state, (await meetingStore.readTranscript(state.meeting)).segments);
-}
-
 function applyTranscript(state, segments) {
   state.transcript = segments;
+  state.sentences = segments.filter((segment) => !segment.notice);
+  state.transcriptBlocks = new Set(segments.map((segment) => segment.blockId));
+  state.materialDirty = true;
   const section = state.root.querySelector('[data-section="transcript"]');
   if (section && resolveMeetingView(state) === "transcript" && !state.transcriptEditing) renderTranscript(state, section);
   if (state.player?.recording) updatePlayerSegmentAction(state, state.player.recording);
@@ -1743,13 +1789,16 @@ function applyTranscript(state, segments) {
 }
 
 async function refreshSummaries(state) {
-  state.summaries = await meetingStore.readSummaries(state.meeting);
-  const latest = state.summaries[0];
+  const summaries = await meetingStore.readSummaries(state.meeting);
+  if (state.destroyed) return;
+  const latest = summaries[0];
+  const content = latest ? await meetingStore.readSummaryContent(latest.id) : "";
+  if (state.destroyed) return;
+  state.summaries = summaries;
   if (latest) {
     state.summaryDocId = latest.id;
-    state.summaryContent = await meetingStore.readSummaryContent(latest.id);
-    if (state.summaryBasisInitialized !== latest.id) {
-      state.summaryBasisInitialized = latest.id;
+    state.summaryContent = content;
+    if (!state.summaryScopeInitialized && !state.summaryGenerating) {
       state.summaryOnlyNotes = Boolean(latest.basis?.onlyNotes);
       state.summarySelectedIds = Array.isArray(latest.basis?.recordingIds) ? latest.basis.recordingIds : null;
       state.materialDirty = true;
@@ -1758,67 +1807,45 @@ async function refreshSummaries(state) {
     state.summaryDocId = "";
     state.summaryContent = "";
   }
+  state.summaryScopeInitialized = true;
   renderSummary(state);
 }
 
-function safeRefreshMaterial(state, data) {
-  return refreshMaterial(state, data).catch((error) => {
+function safeRefreshMaterial(state) {
+  return refreshMaterial(state).catch((error) => {
     state.summaryError = `读取纪要材料失败：${error.message}`;
     renderSummary(state);
   });
 }
 
-async function refreshMaterial(state, data) {
-  const [notes, { segments }] = await Promise.all([
-    meetingStore.readBodyMarkdown(state.docId), data ?? meetingStore.readTranscript(state.meeting),
-  ]);
-  if (state.destroyed) return;
+async function refreshMaterial(state) {
+  const revision = ++state.materialRevision;
+  const notes = await meetingStore.readBodyMarkdown(state.docId);
+  if (state.destroyed || revision !== state.materialRevision) return;
   state.hasNotes = Boolean(String(notes || "").trim());
-  state.transcript = segments;
-  const selected = state.summarySelectedIds
-    ? new Set(state.summarySelectedIds)
-    : null;
-  const transcript = state.transcript
-    .filter((segment) => !segment.notice && (!selected || selected.has(segment.recordingId)))
-    .map((segment) => ({
-      recordingId: segment.recordingId,
-      startMs: segment.startMs,
-      speaker: segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`,
-      text: segment.text,
-    }));
-  let preMeetingNotes = state.meeting?.preNotes || "";
-  try {
-    const local = localStorage.getItem(
-      `siyuan-meeting.preNotes.${state.meeting?.meetingId}`,
-    );
-    if (local) preMeetingNotes = local;
-  } catch {
-    // storage may be unavailable
-  }
-  const liveMeeting =
-    state.snapshot.meeting?.id === state.docId ? state.snapshot.meeting : null;
-  state.material = prompts.buildMaterial({
-    title: state.meeting?.title || "",
-    startedAt:
-      liveMeeting?.firstRecordedAt ||
-      state.meeting?.firstRecordedAt ||
-      state.meeting?.startedAt ||
-      "",
-    preMeetingNotes,
-    meetingNotes: notes,
-    transcript,
-    onlyNotes: state.summaryOnlyNotes,
-  });
+  state.material = summaryMaterial(state.meeting, notes, state.transcript,
+    state.summaryOnlyNotes, state.summarySelectedIds);
   state.materialDirty = false;
   renderViewSwitcher(state);
   renderSummary(state);
 }
 
+function summaryMaterial(meeting, notes, segments, onlyNotes, recordingIds) {
+  return prompts.buildMeetingMaterial({
+    title: meeting.title,
+    startedAt: meeting.firstRecordedAt || meeting.startedAt,
+    preMeetingNotes: meeting.preNotes,
+    meetingNotes: notes, segments, onlyNotes, recordingIds,
+  });
+}
+
 async function refreshAfterSave(state) {
   if (!state.meeting) return;
   try {
-    const data = await refreshTranscriptData(state);
-    await safeRefreshMaterial(state, data);
+    await refreshTranscriptData(state);
+    if (state.destroyed) return;
+    await safeRefreshMaterial(state);
+    if (state.destroyed) return;
     renderChrome(
       state,
       (name) => state.root.querySelector(`[data-field="${name}"]`),
@@ -1882,26 +1909,31 @@ async function discardTranscriptionTask(state, recording) {
 }
 
 async function deleteRecordingAction(state, recording) {
-  let edited;
+  const { recordingId, blockId: expectedBlockId, assetPath: expectedAssetPath } = recording;
+  let edited, expectedFingerprint;
   try {
+    await state.transcriptProtyle?.flushPendingTransactions();
+    expectedFingerprint = await meetingStore.transcriptFingerprint(state.meeting, recordingId);
     const { segments } = await meetingStore.readTranscript(state.meeting);
-    const hasText = segments.some((segment) => segment.recordingId === recording.recordingId);
-    edited = hasText && (!recording.transcriptionFingerprint ||
-      await meetingStore.transcriptFingerprint(state.meeting, recording.recordingId) !== recording.transcriptionFingerprint);
+    if (state.destroyed) return;
+    edited = segments.some((segment) => !segment.notice && segment.recordingId === recordingId) &&
+      expectedFingerprint !== recording.transcriptionFingerprint;
   } catch (error) {
     showMessage(`读取转写失败：${error.message}`, 6000, "error");
     return;
   }
   const warning = edited ? "这段转写含人工修改，勾选同时删除会丢失这些文字。" : "取消勾选可保留已有转写文字。";
   const choice = await confirmDialog("删除录音", `删除这段录音及其附件后无法回听。${warning}`, "删除录音", { danger: true, option: "同时删除这段录音的转写文字" });
-  if (!choice) return;
+  if (!choice || state.destroyed) return;
   if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
       (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
     showMessage("请先完成录音和转写任务", 6000, "error");
     return;
   }
   try {
-    await meetingStore.deleteRecording(state.meeting, recording.recordingId, { deleteTranscript: choice.checked });
+    await meetingStore.deleteRecording(state.meeting, recordingId, {
+      deleteTranscript: choice.checked, expectedBlockId, expectedAssetPath, expectedFingerprint,
+    });
     await refreshTranscriptData(state);
     showMessage(choice.checked ? "录音及转写文字已删除" : "录音已删除，转写文字已保留");
   } catch (error) {
@@ -1916,11 +1948,11 @@ function updatePlayerSegmentAction(state, recording) {
   const taskPending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
   const running = task.running;
   const configured = state.plugin.transcription.isConfigured();
-  const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
+  const hasText = state.sentences.some((item) => item.recordingId === recording.recordingId);
   const hasGaps = Boolean(recording.gaps?.length && configured);
   const needsRecognition = Boolean(recording.assetPath) && (
     running ||
-    Boolean(taskPending && !taskPending.retired) ||
+    Boolean(taskPending) ||
     ["failed", "incomplete"].includes(task.status) ||
     hasGaps ||
     (!hasText && task.status !== "done")
@@ -1935,7 +1967,7 @@ function updatePlayerSegmentAction(state, recording) {
       actionButton.textContent = `${statusLabel("processing", task.phase)}…`;
       actionButton.disabled = true;
       actionButton.onclick = null;
-    } else if (taskPending && !taskPending.retired) {
+    } else if (taskPending) {
       actionButton.className = "meeting-btn meeting-btn--small meeting-btn--attention meeting-player__action";
       actionButton.textContent = taskPending.saved ? "重试清理" : taskPending.failed ? "清理失败任务" : "继续原任务";
       actionButton.disabled = false;
@@ -1963,7 +1995,7 @@ function updatePlayerSegmentAction(state, recording) {
   }
 
   if (player.searchButton) {
-    player.searchButton.hidden = !visibleTranscript(state).length;
+    player.searchButton.hidden = !state.sentences.length;
     player.searchButton.classList.toggle("is-active", state.transcriptSearchOpen);
   }
 }
@@ -1975,7 +2007,7 @@ function openSegmentPicker(state, anchor) {
   const menu = new Menu("meeting-segment-picker");
   for (const recording of available) {
     const task = transcriptionTask(state, recording);
-    const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
+    const hasText = state.sentences.some((item) => item.recordingId === recording.recordingId);
     const stateNote = task.running ? `${statusLabel("processing", task.phase)}…`
       : task.status === "failed" ? "识别失败"
         : recording.gaps?.length && configured ? "部分未转写"
@@ -2000,7 +2032,6 @@ async function continueTranscription(state, recording) {
   state.transcriptionRequests.delete(recording.recordingId);
   try {
     await state.plugin.transcription.start(state.meeting, recording, { resume: true });
-    await refreshRecordings(state);
     renderTranscriptionFeedback(state, recording.recordingId);
   } catch (error) { showMessage(error.message, 6000, "error"); }
 }
@@ -2016,9 +2047,14 @@ async function startTranscription(state, recording) {
   state.transcriptionRequests.set(recordingId, { phase: "checking" });
   renderTranscriptionFeedback(state, recording.recordingId);
   try {
+    await state.transcriptProtyle?.flushPendingTransactions();
     const { recordings, segments } = await meetingStore.readTranscriptData(state.meeting);
-    recording = recordings.find((item) => item.recordingId === recording.recordingId) || recording;
-    const hasText = segments.some((item) => item.recordingId === recording.recordingId);
+    const current = recordings.find((item) => item.recordingId === recordingId);
+    if (!current || current.deleted || current.blockId !== recording.blockId || current.assetPath !== recording.assetPath) {
+      throw new Error("录音已变化，请重新加载会议后重试");
+    }
+    recording = current;
+    const hasText = segments.some((item) => !item.notice && item.recordingId === recordingId);
     const fingerprint = await meetingStore.transcriptFingerprint(state.meeting, recording.recordingId);
     if (hasText || recording.transcriptionStatus === "done") {
       state.transcriptionRequests.set(recordingId, { phase: "confirming" });
@@ -2194,6 +2230,7 @@ function playerView(state, recording, available = []) {
   });
 
   requestAnimationFrame(() => {
+    if (state.destroyed || state.player?.canvas !== canvas) return;
     layoutWaveform(state);
     updatePlayer(state);
   });
@@ -2212,7 +2249,7 @@ function openPlayerMenu(state, event, recording) {
   const task = transcriptionTask(state, recording);
   const taskPending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
   const running = task.running;
-  const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
+  const hasText = state.sentences.some((item) => item.recordingId === recording.recordingId);
   menu.addItem({
     icon: state.audio.paused ? "iconMeetingPlay" : "iconMeetingPause",
     label: state.audio.paused ? "播放" : "暂停",
@@ -2233,7 +2270,7 @@ function openPlayerMenu(state, event, recording) {
     },
   });
   menu.addSeparator();
-  if (taskPending && !taskPending.retired) {
+  if (taskPending) {
     menu.addItem({
       icon: "iconMeetingRefresh",
       label: taskPending.saved ? "重试清理云端录音" : taskPending.failed ? "清理失败任务" : "继续原任务",
@@ -2254,7 +2291,7 @@ function openPlayerMenu(state, event, recording) {
     disabled: running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed),
     click: () => void startTranscription(state, recording),
   });
-  if (visibleTranscript(state).length) {
+  if (state.sentences.length) {
     menu.addItem({
       icon: "iconMeetingCopy",
       label: "复制全部转写",
@@ -2469,7 +2506,7 @@ function renderViewStatus(state) {
         : current ? transcriptionTask(state, current).status || "idle" : "idle";
   button.dataset.state = status;
   const active = resolveMeetingView(state) === "transcript";
-  const canEdit = active && !isLiveTranscript(state) && (state.transcriptEditing || state.transcript.length > 0);
+  const canEdit = active && !isLiveTranscript(state) && (state.transcriptEditing || state.sentences.length > 0);
   const label = status === "failed" ? "转写需要查看" : status === "processing" ? "正在处理转写" : status === "connecting" ? "正在连接转写服务" : status === "recording" ? "实时转写" : status === "off" ? "本段录音未进行实时转写" : status === "paused" ? "实时转写已暂停" : "转写";
   button.title = canEdit ? (state.transcriptEditing ? "点击完成转写编辑（Esc）" : "点击原地编辑转写") : label;
   button.setAttribute("aria-label", label);
@@ -2483,14 +2520,10 @@ function renderViewStatus(state) {
   }
 }
 
-function visibleTranscript(state) {
-  return state.transcript.filter((segment) => !segment.notice);
-}
-
 function renderTranscriptTools(state) {
   const editing = state.transcriptEditing;
   const live = isLiveTranscript(state);
-  const visible = visibleTranscript(state);
+  const visible = state.sentences;
   const find = (name) => state.root.querySelector(`[data-action="${name}"]`);
   state.root.querySelector('[data-field="transcript-reader"]').hidden = editing;
   state.root.querySelector('[data-field="transcript-editor"]').hidden = !editing;
@@ -2571,7 +2604,7 @@ async function toggleTranscriptEditor(state) {
   try {
     if (state.transcriptEditing) {
       await state.transcriptProtyle?.flushPendingTransactions?.();
-      await refreshTranscript(state);
+      await refreshTranscriptData(state);
       state.transcriptEditing = false;
       state.materialDirty = true;
     } else {
@@ -2616,7 +2649,6 @@ function renderTaskFeedback(state, area) {
     feedback.append(h("span", "", `${recordingTitle(recording.index)} · ${transcriptionTaskText(task)}`));
     const pending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
     area.append(feedback);
-    if (pending?.retired) continue;
     const retry = h("button", "meeting-link", pending ? pending.saved ? "重试清理" : "继续原任务" : "重新识别整段");
     retry.onclick = () => pending ? void continueTranscription(state, recording) : void startTranscription(state, recording);
     feedback.append(retry);
@@ -2646,20 +2678,46 @@ function renderTaskFeedback(state, area) {
   return processing;
 }
 
+// Search changes affect only the matched sentence spans. Keep time buttons,
+// speaker controls, paragraph layout and playback highlighting intact.
+function updateTranscriptSearch(state) {
+  const previous = state.transcriptMatches[state.activeMatch];
+  for (const id of new Set(state.transcriptMatches.map((match) => match.blockId))) {
+    const text = state.transcriptRows.get(id);
+    if (text) text.textContent = text.textContent;
+  }
+  state.transcriptMatches = findTranscriptMatches(state.sentences, state.transcriptQuery);
+  const retained = previous ? state.transcriptMatches.findIndex((match) =>
+    match.blockId === previous.blockId && match.start === previous.start) : -1;
+  state.activeMatch = state.transcriptMatches.length ? Math.max(0, retained) : -1;
+  state.matchNodes = [];
+  let index = 0;
+  while (index < state.transcriptMatches.length) {
+    const { blockId } = state.transcriptMatches[index];
+    const node = state.transcriptRows.get(blockId);
+    const text = node.textContent;
+    node.replaceChildren();
+    let offset = 0;
+    do {
+      const match = state.transcriptMatches[index];
+      const mark = h("mark", "", text.slice(match.start, match.end));
+      state.matchNodes.push(mark);
+      mark.dataset.searchCurrent = String(index === state.activeMatch);
+      node.append(text.slice(offset, match.start), mark);
+      offset = match.end;
+      index++;
+    } while (state.transcriptMatches[index]?.blockId === blockId);
+    node.append(text.slice(offset));
+  }
+  renderTranscriptTools(state);
+}
+
 function renderTranscript(state, section = state.root.querySelector('[data-section="transcript"]')) {
   if (!section) return;
   const reader = state.root.querySelector('[data-field="transcript-reader"]');
   const scrollTop = reader.scrollTop;
-  const visible = visibleTranscript(state);
-  const previousMatch = state.transcriptMatches[state.activeMatch];
-  state.transcriptMatches = findTranscriptMatches(visible, state.transcriptQuery);
-  const matchesByBlock = new Map();
-  state.transcriptMatches.forEach((match, index) => {
-    if (!matchesByBlock.has(match.blockId)) matchesByBlock.set(match.blockId, []);
-    matchesByBlock.get(match.blockId).push({ ...match, index });
-  });
-  const retained = previousMatch ? state.transcriptMatches.findIndex((match) => match.blockId === previousMatch.blockId && match.start === previousMatch.start) : -1;
-  state.activeMatch = state.transcriptMatches.length ? Math.max(0, retained) : -1;
+  const visible = state.sentences;
+  state.appendLiveRows = null;
   state.transcriptRows.clear();
   state.playing = [];
   state.matchNodes = [];
@@ -2715,19 +2773,21 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
           : configured ? "点击播放条上的「识别整段」。" : "录音保存后，可在这里回听和转写。",
       ),
     );
+    state.transcriptMatches = [];
+    state.activeMatch = -1;
     renderTranscriptTools(state);
     return;
   }
 
   const colors = new Map();
   const groups = new Map();
-  for (const segment of visible) {
+  for (const segment of state.transcript) {
     if (!groups.has(segment.recordingId)) groups.set(segment.recordingId, []);
     groups.get(segment.recordingId).push(segment);
   }
   for (const recording of transcriptRecordings(state.recordings, visible)) {
     const segments = groups.get(recording.recordingId);
-    if (!segments?.length) continue;
+    if (!segments?.some((item) => !item.notice)) continue;
     const group = h("div", "meeting-transcript-group");
     const title = h("div", "meeting-transcript-group__title", recording.orphaned ? "录音已移除" : recordingTitle(recording.index));
     if (!recording.orphaned) title.append(h("span", "meeting-transcript-group__meta", recordingRange(recording)));
@@ -2736,9 +2796,12 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     const breaks = [
       ...(recording.events || []).filter((item) => ["pause", "gap"].includes(item.type)).map((item) => item.elapsedMs),
       ...(recording.gaps || []).map((item) => item.startMs),
-      ...state.transcript.filter((item) => item.notice && item.recordingId === recording.recordingId).map((item) => item.startMs),
     ];
-    for (const segment of segments) {
+    const appendSentence = (segment) => {
+      if (segment.notice) {
+        breaks.push(segment.startMs);
+        return;
+      }
       const label = segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`;
       const continued = previous && previous.speakerLabel === label &&
         segment.startMs - previous.endMs <= 3000 && paragraphLength + segment.text.length <= 240 &&
@@ -2778,23 +2841,18 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
         paragraph.append(" ");
       }
       paragraphLength += segment.text.length;
-      let offset = 0;
-      for (const match of matchesByBlock.get(segment.blockId) || []) {
-        text.append(document.createTextNode(segment.text.slice(offset, match.start)));
-        const mark = h("mark", "", segment.text.slice(match.start, match.end));
-        state.matchNodes[match.index] = mark;
-        mark.dataset.searchCurrent = String(match.index === state.activeMatch);
-        text.append(mark);
-        offset = match.end;
-      }
-      text.append(document.createTextNode(segment.text.slice(offset)));
+      text.textContent = segment.text;
       paragraph.append(text);
+    };
+    segments.forEach(appendSentence);
+    if (live && state.snapshot.recordingId === recording.recordingId) {
+      state.appendLiveRows = (added) => added.forEach(appendSentence);
     }
     section.append(group);
   }
   if (listening) section.append(listeningLine());
   state.playbackKey = null;
-  renderTranscriptTools(state);
+  updateTranscriptSearch(state);
   if (!state.transcriptEditing) {
     if (live && state.followLive && !state.transcriptQuery.trim()) scrollTranscriptTo(state, reader.scrollHeight);
     else scrollTranscriptTo(state, scrollTop);
@@ -2893,11 +2951,11 @@ function renameTranscriptSpeaker(state, segment) {
       const targets = scope === "meeting" ? same : scope === "recording" ? recording : [segment];
       await meetingStore.renameTranscriptSpeaker(state.meeting, label, input.value, new Set(targets.map((item) => item.blockId)));
       state.materialDirty = true;
-      await refreshTranscript(state);
+      await refreshTranscriptData(state);
       dialog.destroy();
     } catch (error) {
       dialog.element.querySelector('[data-field="error"]').textContent = error.message;
-      await refreshTranscript(state).catch(() => {});
+      await refreshTranscriptData(state).catch(() => {});
       save.disabled = false;
     }
   };
@@ -3172,13 +3230,13 @@ function isTimeTitle(title) {
   return /^会议 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(title);
 }
 
-function currentSummaryBasis(state, hotwords) {
+function currentSummaryBasis(state) {
   const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
   if (!template) return null;
   return prompts.buildSummaryBasis(state.material, template, {
     onlyNotes: state.summaryOnlyNotes, recordingIds: state.summarySelectedIds,
-    hotwords: hotwords ?? (state.summaries[0]?.basis?.hotwords
-      ? effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting) : []),
+    hotwords: state.summaries[0]?.basis?.hotwords
+      ? effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting) : [],
   });
 }
 
@@ -3240,7 +3298,7 @@ function appendSummaryScope(state, container) {
 function incompleteSummaryRecordings(state) {
   if (state.summaryOnlyNotes) return [];
   const selected = state.summarySelectedIds ? new Set(state.summarySelectedIds) : null;
-  const recordedText = new Set(visibleTranscript(state).map((segment) => segment.recordingId));
+  const recordedText = new Set(state.sentences.map((segment) => segment.recordingId));
   const items = state.recordings
     .filter((recording) => !selected || selected.has(recording.recordingId))
     .filter((recording) => recording.transcriptionStatus !== "done" || recording.gaps?.length)
@@ -3386,36 +3444,48 @@ async function generateSummary(state) {
   state.summaryAbort = abort;
   let phase = "preparing";
   try {
+    // A synced summary can change while the editors flush. Its stored basis must
+    // never expand the user's selection for the current request.
+    const meeting = { ...state.meeting };
+    const onlyNotes = state.summaryOnlyNotes;
+    const recordingIds = state.summarySelectedIds?.slice() ?? null;
+    const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
+    if (!template) throw new Error("模板已不可用，请重新选择模板后再生成。");
+    const words = effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting);
+    const hotwords = state.summaryHotwordConsent === sha256(JSON.stringify(words)) ? words : [];
+    await Promise.all(state.tab.editors.map((editor) => editor.flushPendingTransactions()));
+    abort.signal.throwIfAborted();
     // A meeting tab can outlive a settings update or synchronization. Resolve
     // once from the kernel, then freeze it for the entire generation.
     const { conf } = await api.post("/api/system/getConf");
+    abort.signal.throwIfAborted();
     const resolved = JSON.parse(JSON.stringify(ai.getEditingModel(conf.ai || null)));
     if (!resolved) throw new Error("尚未配置 AI：请在思源设置中配置 AI 模型");
-    const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
-    if (state.summaries.length > 1) {
+    const [{ segments }, summaries, notes] = await Promise.all([
+      onlyNotes ? { segments: [] } : meetingStore.readTranscript(meeting),
+      meetingStore.readSummaries(meeting),
+      meetingStore.readBodyMarkdown(state.docId),
+    ]);
+    abort.signal.throwIfAborted();
+    if (summaries.length > 1) {
       throw new Error("这场会议中有多份旧纪要。请先在思源中保留一份，再重新生成。");
     }
-    await refreshMaterial(state, data);
+    const material = summaryMaterial(meeting, notes, segments, onlyNotes, recordingIds);
     const budget = prompts.contextCharacterBudget(resolved?.model);
-    const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
-    if (!template) throw new Error("模板已不可用，请重新选择模板后再生成。");
-    const material = state.material;
     const suggestTitle = isTimeTitle(material.title);
     state.suggestTitle = suggestTitle;
     const system = prompts.buildSystemPrompt({ date: new Date(), template, suggestTitle });
-    const words = effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting);
-    const hotwords = state.summaryHotwordConsent === sha256(JSON.stringify(words)) ? words : [];
     const user = prompts.withHotwords(material.userPrompt, hotwords);
-    const basis = currentSummaryBasis(state, hotwords);
+    const basis = prompts.buildSummaryBasis(material, template, { onlyNotes, recordingIds, hotwords });
     const characters = prompts.countNormalizedCharacters(`${system}\n${user}`);
     if (budget && characters > budget) {
       throw new Error(
         `本次内容约 ${characters} 字，超过所选模型约 ${budget} 字的处理范围。请${hotwords.length ? "取消发送热词、" : ""}只用笔记或选择较少的录音段。`,
       );
     }
-    const sources = summarySourceText(state);
-    const existing = state.summaries[0];
-    const expectedFingerprint = existing ? sha256(state.summaryContent.trim()) : "";
+    const sources = material.sources;
+    const existing = summaries[0];
+    const expectedFingerprint = existing ? sha256((await meetingStore.readSummaryContent(existing.id)).trim()) : "";
     const edited = Boolean(existing && (!existing.fingerprint || existing.fingerprint !== expectedFingerprint));
     const warnings = [];
     if (existing) {
@@ -3481,7 +3551,6 @@ async function saveSummaryDraft(state) {
   const draft = state.summaryDraft;
   const saved = await meetingStore.saveSummary(state.meeting, draft);
   state.summaries = [{ id: saved.docId, generatedAt: draft.generatedAt, sources: draft.sources, fingerprint: saved.fingerprint, basis: draft.basis }];
-  state.summaryBasisInitialized = saved.docId;
   state.summaryDocId = saved.docId;
   state.summaryContent = saved.content;
   state.summaryNotice = "";
@@ -3527,16 +3596,6 @@ function throttledStreamRender(state) {
     const content = state.root.querySelector(".meeting-summary-content--streaming");
     if (state.summaryGenerating && content) updateSummaryStream(state, content);
   }, 80);
-}
-
-function summarySourceText(state) {
-  if (state.summaryOnlyNotes) return "仅根据笔记生成";
-  const withTranscript = new Set(visibleTranscript(state).map((segment) => segment.recordingId));
-  const selected = state.summarySelectedIds
-    ? new Set(state.summarySelectedIds)
-    : null;
-  const count = Array.from(withTranscript).filter((id) => !selected || selected.has(id)).length;
-  return count ? `基于笔记与 ${count} 段转写` : "仅根据笔记生成";
 }
 
 async function regenerateSummary(state) {
@@ -3685,7 +3744,7 @@ function openCopyMeeting(state) {
     content: `<div class="b3-dialog__content meeting-confirm">
       <label><input type="checkbox" value="summary" ${state.summaries.length ? "checked" : "disabled"}> 纪要</label>
       <label><input type="checkbox" value="notes" checked> 笔记</label>
-      <label><input type="checkbox" value="transcript" ${visibleTranscript(state).length ? "" : "disabled"}> 转写</label>
+      <label><input type="checkbox" value="transcript" ${state.sentences.length ? "" : "disabled"}> 转写</label>
       <div class="meeting-confirm__actions"><button type="button" class="b3-button">复制</button></div>
     </div>`,
   });
@@ -3790,8 +3849,11 @@ function openMoreMenu(state) {
 async function refreshAll(state) {
   try {
     state.meeting = await meetingStore.getMeeting(state.docId);
-    const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
-    await refreshMaterial(state, data);
+    if (state.destroyed) return;
+    await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
+    if (state.destroyed) return;
+    await refreshMaterial(state);
+    if (state.destroyed) return;
     renderChrome(state, (name) => state.root.querySelector(`[data-field="${name}"]`), (name) => state.root.querySelector(`[data-action="${name}"]`));
     renderMeetingView(state);
     state.tab.tab?.updateTitle?.(state.meeting.title || "");

@@ -213,21 +213,6 @@ test("a lost submit response stays uncertain and reopening never resubmits audio
   assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "incomplete");
 });
 
-test("restart leaves an unfinished retired task available for explicit discard without sending it to Tencent", async (t) => {
-  const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-retired-"));
-  t.after(() => fs.rmSync(storageRoot, { recursive: true, force: true }));
-  const manager = new TranscriptionManager({ controller: { storageRoot } });
-  const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
-  const id = "11111111-1111-4111-8111-111111111111";
-  manager.saveJob({ id, meetingId: meeting.id, recordingId: recording.recordingId, service: "doubao",
-    phase: "ready", parts: [{ key: `siyuan-meeting/${id}/0.wav`, stage: "submitted", taskId: "123" }] });
-  await manager.start(meeting, recording, { resume: true, queryOnly: true });
-  const pending = manager.pendingFor(meeting.id, recording.recordingId);
-  assert.equal(pending.retired, true);
-  assert.equal(pending.canDiscard, true);
-  assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "incomplete");
-});
-
 test("saved recognition results survive a document outage without a second recognition request", async (t) => {
   const cloud = require("../src/cloud");
   const tencent = require("../src/tencent");

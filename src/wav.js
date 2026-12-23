@@ -97,10 +97,57 @@ function checkAbort(signal) {
   }
 }
 
+// The recorder writes a canonical 44-byte PCM header. Use bounded kernel
+// reads for gaps so a few missing seconds need no copy of the full archive.
+async function openGapSource(assetPath, signal) {
+  let size, validator, version;
+  async function read(buffer, offset, length, position) {
+    const end = position + length - 1;
+    const headers = { Range: `bytes=${position}-${end}` };
+    if (version) headers["If-Range"] = version;
+    const response = await fetch(`/${assetPath}`, { headers, signal, redirect: "error" });
+    const range = response.headers.get("content-range");
+    if (position === 0) {
+      size = Number(/^bytes 0-43\/(\d+)$/.exec(range)?.[1]);
+      validator = response.headers.has("etag") ? "etag" : "last-modified";
+      version = response.headers.get(validator);
+      if (response.status === 200 || (response.status === 206 && (!version || version.startsWith("W/")))) {
+        await response.body?.cancel();
+        return null;
+      }
+    }
+    if (response.status !== 206 || !response.body || !Number.isSafeInteger(size) ||
+        range !== `bytes ${position}-${end}/${size}` || response.headers.get(validator) !== version) {
+      await response.body?.cancel();
+      throw invalidAudio();
+    }
+    let bytesRead = 0;
+    for await (const chunk of response.body) {
+      if (bytesRead + chunk.byteLength > length) throw invalidAudio();
+      buffer.set(chunk, offset + bytesRead);
+      bytesRead += chunk.byteLength;
+    }
+    if (bytesRead !== length) throw invalidAudio();
+    return { bytesRead };
+  }
+
+  const header = Buffer.alloc(HEADER_BYTES);
+  if (!await read(header, 0, HEADER_BYTES, 0)) return null;
+  const channels = header.readUInt16LE(22);
+  const blockAlign = channels * 2;
+  const frames = (size - HEADER_BYTES) / blockAlign;
+  const sampleRate = 16000;
+  if (![1, 2].includes(channels) || !Number.isInteger(frames) || frames <= 0 || size > 0xffffffff + 8 ||
+      !header.equals(wavHeader({ frames, channels, sampleRate }))) return null;
+  return { read, info: { channels, sampleRate, blockAlign, frames, dataOffset: HEADER_BYTES,
+    durationMs: frames * 1000 / sampleRate } };
+}
+
 /** Write mono requests incrementally; the archived source is never changed. */
 async function* wavParts(file, { startMs = 0, endMs, signal, directory, prefix = "part", maxBytes, maxSeconds = 5 * 3600 } = {}) {
   checkAbort(signal);
-  const info = readWavInfo(file);
+  const local = typeof file === "string";
+  const info = local ? readWavInfo(file) : file.info;
   if (info.sampleRate !== 16000) throw new Error("请使用会议插件保存的 16 kHz 原录音进行识别");
   const end = endMs === undefined ? info.durationMs : Number(endMs);
   const start = Number(startMs);
@@ -113,7 +160,7 @@ async function* wavParts(file, { startMs = 0, endMs, signal, directory, prefix =
   const firstFrame = Math.round(start / 1000 * info.sampleRate);
   const finalFrame = Math.min(info.frames, Math.round(end / 1000 * info.sampleRate));
   const partCount = Math.ceil((finalFrame - firstFrame) / framesPerPart);
-  const handle = await fs.promises.open(file, "r");
+  const handle = local ? await fs.promises.open(file, "r") : file;
   try {
     let partIndex = 0;
     for (let frame = firstFrame; frame < finalFrame; frame += framesPerPart) {
@@ -148,7 +195,7 @@ async function* wavParts(file, { startMs = 0, endMs, signal, directory, prefix =
       yield { file: output, startMs: frame * 1000 / info.sampleRate, endMs: (frame + frames) * 1000 / info.sampleRate,
         partIndex: partIndex++, partCount, channels: 1, sampleRate: info.sampleRate };
     }
-  } finally { await handle.close(); }
+  } finally { if (local) await handle.close(); }
 }
 
-module.exports = { readWavInfo, wavParts, wavHeader };
+module.exports = { readWavInfo, wavParts, wavHeader, openGapSource };

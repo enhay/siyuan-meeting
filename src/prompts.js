@@ -268,6 +268,25 @@ function withHotwords(userPrompt, words) {
 ${JSON.stringify(words)}`;
 }
 
+// Use the same selected sentences for the prompt, fingerprints and source label.
+// The store already orders sentences by recording, then by time within it.
+function buildMeetingMaterial({ segments, onlyNotes, recordingIds, ...notes }) {
+  const selected = recordingIds ? new Set(recordingIds) : null;
+  const transcript = onlyNotes ? [] : segments
+    .filter((segment) => !segment.notice && (!selected || selected.has(segment.recordingId)))
+    .map((segment) => ({
+      recordingId: segment.recordingId,
+      startMs: segment.startMs,
+      speaker: segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`,
+      text: segment.text,
+    }));
+  const count = new Set(transcript.map((item) => item.recordingId)).size;
+  return {
+    ...buildMaterial({ ...notes, transcript, onlyNotes }),
+    sources: count ? `基于笔记与 ${count} 段转写` : "仅根据笔记生成",
+  };
+}
+
 function buildMaterial({
   title = "",
   startedAt = "",
@@ -324,6 +343,7 @@ module.exports = {
   buildFormatRequirements,
   buildSystemPrompt,
   buildUserPrompt,
+  buildMeetingMaterial,
   buildMaterial,
   withHotwords,
   formatTranscript,

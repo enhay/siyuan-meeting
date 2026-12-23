@@ -70,6 +70,7 @@ class RecordingStore {
     this.meta = {
       version: 2,
       recordingId: this.recordingId,
+      removeAfterVerifiedArchive: true,
       meetingId: meta.meetingId || "",
       docId: meta.docId || "",
       segmentNo: Number(meta.segmentNo || 0) || 0,
@@ -182,14 +183,17 @@ function round(value) {
   return Math.round((Number(value) || 0) * 1000) / 1000;
 }
 
-function readRecording(dir) {
+function readRecording(dir, { pendingOnly = false } = {}) {
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "recording.json"), "utf8"));
+  if (pendingOnly && meta.archived && meta.phase === "saved") return null;
   const file = path.join(dir, "audio.wav");
   let peaks = null;
-  try {
-    peaks = JSON.parse(fs.readFileSync(path.join(dir, "peaks.json"), "utf8"));
-  } catch {
-    // peaks are optional; a crashed recording may not have written them
+  if (!pendingOnly) {
+    try {
+      peaks = JSON.parse(fs.readFileSync(path.join(dir, "peaks.json"), "utf8"));
+    } catch {
+      // peaks are optional; a crashed recording may not have written them
+    }
   }
   try {
     const bytes = fs.statSync(file).size - 44;
@@ -216,16 +220,17 @@ function walk(root, depth = 0) {
   return out;
 }
 
-function recover(root) {
+function recover(root, options) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   return walk(root)
     .map((dir) => {
       try {
-        return readRecording(dir);
+        return readRecording(dir, options);
       } catch (error) {
         return { dir, error: error.message, meta: null };
       }
     })
+    .filter(Boolean)
     .sort((a, b) => String(a.meta?.startedAt || "").localeCompare(String(b.meta?.startedAt || "")));
 }
 
@@ -245,6 +250,7 @@ function finalizeInterrupted(dir) {
 }
 
 module.exports = {
+  atomicWrite,
   RecordingStore,
   recover,
   finalizeInterrupted,

@@ -53,7 +53,7 @@ function requestHeaders(provider, protocol) {
   const headers = {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
-    "User-Agent": "SiYuan-Meeting/0.1.0",
+    "User-Agent": "SiYuan-Meeting/0.1.1",
     ...(provider.headers || {}),
   };
   const kind = String(protocol || "").toLowerCase();
@@ -262,8 +262,11 @@ function requestStream(urlString, headers, payload, { signal, onDelta } = {}) {
             let event;
             try {
               event = JSON.parse(data);
+              if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("Invalid event");
             } catch {
-              continue;
+              reject(Object.assign(new Error("AI 返回的纪要数据损坏，本次内容未保存。"), { code: "INVALID_RESPONSE" }));
+              response.destroy();
+              return;
             }
             if (event.error || event.type === "error" || event.type === "response.failed") {
               response.destroy();

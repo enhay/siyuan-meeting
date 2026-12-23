@@ -62,7 +62,9 @@ test("deleting a recording removes its unshared attachment while retaining trans
   t.mock.method(api, "setBlockAttrs", async (_id, next) => Object.assign(attrs, next));
   const calls = [];
   t.mock.method(api, "post", async (endpoint, payload) => { calls.push({ endpoint, payload }); });
-  await meetingStore.deleteRecording({ id: "meeting" }, "recording");
+  await meetingStore.deleteRecording({ id: "meeting" }, "recording", {
+    expectedBlockId: "audio-block", expectedAssetPath: "assets/audio.wav",
+  });
   assert.equal(calls[0].payload.path, "/data/assets/audio.wav");
   assert.equal(attrs[meetingStore.ATTR.recordingId], "recording");
   assert.equal(attrs[meetingStore.ATTR.recordingAsset], "");
@@ -87,7 +89,11 @@ test("deleting a recording with its transcript removes only that recording's tra
   t.mock.method(api, "post", async () => {});
   let deleted;
   t.mock.method(api, "deleteBlocks", async (ids) => { deleted = ids; });
-  await meetingStore.deleteRecording({ id: "meeting" }, "recording", { deleteTranscript: true });
+  const meeting = { id: "meeting" };
+  const expectedFingerprint = await meetingStore.transcriptFingerprint(meeting, "recording");
+  await meetingStore.deleteRecording(meeting, "recording", {
+    deleteTranscript: true, expectedBlockId: "audio-block", expectedAssetPath: "assets/audio.wav", expectedFingerprint,
+  });
   assert.deepEqual(deleted, ["own-text"]);
 });
 
@@ -181,16 +187,6 @@ test("creating transcript and summary children keeps the native documents free o
   assert.equal(await meetingStore.ensureTranscriptDoc(meeting), transcript);
   assert.equal(await meetingStore.readBodyMarkdown(parent), "**保留原始笔记**");
   assert.deepEqual([...docs.values()], [[{ id: "note", markdown: "**保留原始笔记**" }], [], []]);
-});
-
-test("an old meeting with only a transcript link and a native empty paragraph has no notes", async (t) => {
-  const api = require("../src/siyuan-api");
-  const navigation = { id: "link", type: "p", markdown: "((20261125141629-riqa4ay '转写'))",
-    attrs: { [meetingStore.ATTR.navigation]: "transcript" } };
-  const blocks = [navigation, { id: "blank", type: "p", attrs: {} }];
-  t.mock.method(api, "getDocMarkdown", async () => navigation.markdown + "\n\n\u200d");
-  t.mock.method(api, "listBlocksWithAttr", async () => blocks);
-  assert.equal(await meetingStore.readBodyMarkdown("meeting"), "");
 });
 
 // A completed transcription must not schedule a second paid repair from a stale file.

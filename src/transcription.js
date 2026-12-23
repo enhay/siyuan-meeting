@@ -10,7 +10,7 @@ const { pipeline } = require("node:stream/promises");
 const meetingStore = require("./meeting-store");
 const tencent = require("./tencent");
 const { effectiveHotwords, validateHotwords } = require("./hotwords");
-const { wavParts } = require("./wav");
+const { wavParts, openGapSource } = require("./wav");
 const { mergeGaps } = require("../capture/realtime.cjs");
 
 const MAX_FILE_BYTES = 1000000000;
@@ -37,12 +37,6 @@ async function copyRecording(assetPath, target, signal, maxBytes = Infinity) {
     if (!size) throw cloud.failure("录音附件为空，请检查同步状态后重试");
   }
   await pipeline(audio(), fs.createWriteStream(target, { mode: 0o600 }), { signal });
-}
-
-// Completed results can still be saved locally. Never send another provider's tasks to Tencent.
-function isRetired(job) {
-  return job.service !== "tencent" && !job.saved && !job.failed &&
-    (job.phase === "preparing" || job.parts.some((part) => part.stage !== "done"));
 }
 
 function secret(plugin, name) {
@@ -155,7 +149,7 @@ class TranscriptionManager {
     try {
       const job = JSON.parse(fs.readFileSync(file, "utf8"));
       if (job.meetingId !== meetingId || job.recordingId !== recordingId ||
-          !["tencent", "doubao"].includes(job.service) || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
+          job.service !== "tencent" || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
           job.parts.some((part, index) => !["wav", "mp3", "m4a"].includes(part.format || "wav") ||
             part.key !== `siyuan-meeting/${job.id}/${index}.${part.format || "wav"}`)) throw new Error("invalid job");
       return job;
@@ -176,9 +170,8 @@ class TranscriptionManager {
   pendingFor(meetingId, recordingId) {
     const job = this.readJob(meetingId, recordingId);
     if (!job) return null;
-    const retired = isRetired(job);
-    return { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase, retired,
-      canDiscard: retired || job.failed || job.parts.every((part) => part.stage === "done") };
+    return { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase,
+      canDiscard: job.failed || job.parts.every((part) => part.stage === "done") };
   }
 
   async cleanup(job, signal) {
@@ -206,7 +199,7 @@ class TranscriptionManager {
     let appended = [];
     if (message.segments?.length) {
       try {
-        appended = await meetingStore.writeTranscript(meeting, recordingId, message.segments, { append: true });
+        appended = await meetingStore.appendRealtime(meeting, recordingId, message.segments);
       } catch {
         this.persistenceGaps.set(key, mergeGaps([
           ...(this.persistenceGaps.get(key) || []),
@@ -215,10 +208,13 @@ class TranscriptionManager {
       }
     }
     const missing = this.persistenceGaps.get(key) || [];
+    const fingerprint = message.final && await meetingStore.finishRealtime(meeting, recordingId).catch(() => "");
+    if (message.final) this.persistenceGaps.delete(key);
     const gaps = mergeGaps([...(message.gaps || []), ...missing]);
     const status = message.final && missing.length ? "incomplete" : message.status || "recording";
     const error = missing.length ? "部分转写未能写入会议" : message.error || "";
     await this.setState(meeting, recordingId, status, error, {
+      ...(fingerprint ? { transcriptionFingerprint: fingerprint } : {}),
       transcriptionIssue: message.configurationRequired && !missing.length ? "configuration-required" : "",
       gaps, ...(message.meta ? { realtimeEnabled: Boolean(message.meta.realtimeEnabled) } : {}),
     }, { appended });
@@ -230,10 +226,6 @@ class TranscriptionManager {
     if (this.closing || this.jobs.has(recording.recordingId)) return;
     if (!recording.assetPath) throw new Error("录音保存完成后才能转写");
     let job = this.readJob(meeting.id, recording.recordingId);
-    if (job && isRetired(job)) {
-      this.notify(meeting, recording.recordingId, "incomplete", "原转写服务已停用，请放弃未完成的任务后重新识别");
-      return;
-    }
     if (!resume && job && !job.failed && !job.saved) throw new Error("这段录音还有未完成任务，请先继续原任务，避免重复识别");
     const controller = new AbortController();
     const { signal } = controller;
@@ -297,9 +289,10 @@ class TranscriptionManager {
         } else {
           const source = path.join(dir, "source.wav");
           try {
-            await copyRecording(recording.assetPath, source, signal);
+            const ranged = gapsOnly && await openGapSource(recording.assetPath, signal);
+            if (!ranged) await copyRecording(recording.assetPath, source, signal);
             for (const [index, range] of ranges.entries()) {
-              for await (const part of wavParts(source, { ...range, signal, directory: dir, prefix: `range-${index}`,
+              for await (const part of wavParts(ranged || source, { ...range, signal, directory: dir, prefix: `range-${index}`,
                 maxBytes: MAX_FILE_BYTES })) {
                 job.parts.push({ name: path.basename(part.file), startMs: part.startMs, endMs: part.endMs,
                   key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared" });
@@ -433,7 +426,7 @@ class TranscriptionManager {
     if (this.isRunning(recording.recordingId)) return;
     const job = this.readJob(meeting.id, recording.recordingId);
     if (!job) return;
-    if (!isRetired(job) && !job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
+    if (!job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
     await this.cleanup(job);
     await this.setState(meeting, recording.recordingId, job.saved ? "done" : "incomplete", "");
   }

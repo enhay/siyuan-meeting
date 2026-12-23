@@ -29,3 +29,14 @@ test("selected built-in template changes the format instructions while retaining
     assert.ok(prompt.includes("保留差异，不擅自裁决"));
   }
 });
+
+// A new selection must never send the previous recording's text to the model.
+test("meeting AI material respects notes-only and selected recording IDs", () => {
+  const { buildMeetingMaterial } = require("../src/prompts");
+  const segments = [{ recordingId: "one", text: "保密讨论" }, { recordingId: "two", text: "公开事项" }];
+  const only = buildMeetingMaterial({ segments, onlyNotes: true, meetingNotes: "周会" });
+  const selected = buildMeetingMaterial({ segments, recordingIds: ["two"], meetingNotes: "周会" });
+  assert.equal(only.userPrompt, buildMaterial({ meetingNotes: "周会" }).userPrompt);
+  assert.equal(selected.userPrompt, buildMaterial({ meetingNotes: "周会",
+    transcript: [{ recordingId: "two", speaker: "说话人 1", text: "公开事项" }] }).userPrompt);
+});

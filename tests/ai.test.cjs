@@ -55,3 +55,16 @@ test("a split reasoning block and title are never part of the meeting minutes", 
   });
   assert.throws(() => summaryOutput("结论\n<think>未结束", false));
 });
+
+// A trailing completion marker must not turn a corrupted stream into saved minutes.
+test("a damaged AI event aborts the summary even if the service reports completion", async (t) => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end('data: {"choices":[{"delta":{"content":"开头"}}]}\n\ndata: {"choices":[bad]}\n\ndata: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const resolved = { provider: { baseURL: `http://127.0.0.1:${server.address().port}`, protocol: "openai" }, model: { name: "synthetic" }, editing: {} };
+  await assert.rejects(streamSummary({ system: "test", user: "test", resolved }), { code: "INVALID_RESPONSE" });
+});

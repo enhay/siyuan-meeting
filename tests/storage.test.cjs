@@ -96,3 +96,31 @@ test("a completed store writes peaks and closes its file", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Only a new completed recording whose attachment matches in full can lose its local copy.
+test("archive cleanup keeps old and mismatching originals and removes a verified new copy", async (t) => {
+  const { removeVerifiedCopy } = require("../src/archive-cleanup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-verified-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new RecordingStore({ root: path.join(root, "meeting"), sampleRate: 16000,
+    channels: 1, meta: { meetingId: "meeting" } });
+  store.append(new Float32Array(16000), 0);
+  store.phase("saved");
+  const asset = "assets/synthetic.wav";
+  const original = fs.readFileSync(store.file);
+  let attachment = original;
+  t.mock.method(globalThis, "fetch", async () => new Response(attachment));
+  const meta = { ...store.meta, archived: true, asset };
+  const file = path.join(store.dir, "recording.json");
+  fs.writeFileSync(file, JSON.stringify({ ...meta, removeAfterVerifiedArchive: undefined }));
+  assert.equal(await removeVerifiedCopy(store.file, asset, root), false);
+  assert.deepEqual(fs.readFileSync(store.file), original);
+  fs.writeFileSync(file, JSON.stringify(meta));
+  attachment = Buffer.from(original);
+  attachment[attachment.length - 1] ^= 1;
+  assert.equal(await removeVerifiedCopy(store.file, asset, root), false);
+  assert.deepEqual(fs.readFileSync(store.file), original);
+  attachment = original;
+  assert.equal(await removeVerifiedCopy(store.file, asset, root), true);
+  assert.throws(() => fs.readFileSync(store.file), { code: "ENOENT" });
+});
