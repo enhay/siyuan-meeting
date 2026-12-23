@@ -2953,8 +2953,8 @@ module.exports = { parseHotwords, effectiveHotwords, validateHotwords, tencentHo
  * SiYuan theme; only the recording red is fixed by design.
  */
 const ICONS = `
-<symbol id="iconMeetingMic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>
+<symbol id="iconMeetingMic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+  <path d="M5.25 7v3M8.625 4.5v8M12 2v13M15.375 4.5v8M18.75 7v3M2.25 10a9.75 9 0 0 0 19.5 0M12 19v3M8.5 22h7"/>
 </symbol>
 <symbol id="iconMeetingMicOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <path d="M9 5a3 3 0 0 1 6 0v6M9 9v2a3 3 0 0 0 4.8 2.4M5 11a7 7 0 0 0 10.6 6M12 18v3M8 21h8M3 3l18 18"/>
