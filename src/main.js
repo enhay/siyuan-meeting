@@ -370,12 +370,13 @@ module.exports = class MeetingPlugin extends Plugin {
     button.removeAttribute("title");
   }
 
-  openMeetingTab(docId, title = "会议") {
+  openMeetingTab(docId, title = "会议", hit) {
     const opened = this.getOpenedTab?.() || {};
     const existing = (opened[TAB_MEETING] || []).find((model) => model.data?.id === docId);
     if (existing?.tab) {
       try {
         existing.tab.parent?.switchTab(existing.tab.headElement);
+        if (hit) existing.meetingHit(hit);
         return existing.tab;
       } catch {
         // fall through and open a new tab
@@ -387,7 +388,7 @@ module.exports = class MeetingPlugin extends Plugin {
         id: this.name + TAB_MEETING,
         icon: "iconMeetingMic",
         title,
-        data: { id: docId },
+        data: { id: docId, hit },
       },
     });
   }

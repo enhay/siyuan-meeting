@@ -43,3 +43,15 @@ test("AI failures distinguish authentication from request denial and retain only
     });
   }
 });
+
+test("a split reasoning block and title are never part of the meeting minutes", () => {
+  const { summaryOutput } = require("../src/ai");
+  const prefix = "<think>未公开推理\n多行</think>\n[建议标题] 上线安排\n";
+  for (let n = 1; n <= prefix.length; n++) {
+    assert.equal(summaryOutput(prefix.slice(0, n), true, true).markdown, "");
+  }
+  assert.deepEqual(summaryOutput(prefix + "• 周五上线", true), {
+    title: "上线安排", markdown: "- 周五上线",
+  });
+  assert.throws(() => summaryOutput("结论\n<think>未结束", false));
+});

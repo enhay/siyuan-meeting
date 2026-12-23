@@ -157,8 +157,7 @@ async function devices() {
     }));
 }
 
-async function openStreams() {
-  const next = [];
+async function acquireStreams({ online, deviceId }, next, check) {
   try {
     if (online) {
       // Called directly from the click / executeJavaScript user gesture. Do not
@@ -170,8 +169,8 @@ async function openStreams() {
       }
       for (const video of system.getVideoTracks()) video.stop();
       next.push(system);
+      check?.();
     }
-    const deviceId = options?.deviceId || "";
     const mic = await navigator.mediaDevices.getUserMedia({
       audio: {
         ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
@@ -182,36 +181,93 @@ async function openStreams() {
       },
     });
     next.unshift(mic);
-
-    for (const [index, stream] of next.entries()) {
-      for (const track of stream.getAudioTracks()) {
-        track.onended = () => {
-          ended[index] = true;
-          const name = index === 0 ? "麦克风" : "电脑声音";
-          needsAttention = `${name}已断开；另一路仍在保存，可重新连接或结束录音`;
-          sendState();
-          if (ended[0] && (ended[1] || !online)) {
-            fail(new Error("所有声音输入都已断开，请结束录音以保存已录部分"), { keepStore: true });
-          }
-        };
-        track.onmute = () => {
-          needsAttention = `${index === 0 ? "麦克风" : "电脑声音"}暂时无数据，请检查设备`;
-          sendState();
-        };
-        track.onunmute = () => {
-          needsAttention = "";
-          sendState();
-        };
-      }
-    }
-    streams = next;
-    ended.fill(false);
+    check?.();
   } catch (error) {
     for (const stream of next) {
       for (const track of stream.getTracks()) track.stop();
     }
     throw error;
   }
+}
+
+let preview = null;
+
+window.meetingStopPreview = (id) => {
+  if (!preview || preview.id !== id) return;
+  const current = preview;
+  preview = null;
+  clearInterval(current.timer);
+  for (const stream of current.streams) {
+    for (const track of stream.getTracks()) track.stop();
+  }
+  if (current.context) void current.context.close();
+  current.finish();
+};
+
+window.meetingPreview = async ({ id, online, deviceId }) => {
+  if (busy || (store && !["idle", "saved"].includes(phase))) return "已有会议在录音";
+  if (preview) return "已有试音正在进行";
+  const current = { id, streams: [] };
+  const done = new Promise((resolve) => { current.finish = resolve; });
+  preview = current;
+  try {
+    // A permission prompt can outlive the settings dialog or a hardware start.
+    await acquireStreams({ online, deviceId }, current.streams, () => {
+      if (current !== preview) throw new Error("试音已结束");
+    });
+    const audio = current.context = new AudioContext({ sampleRate: CAPTURE_RATE });
+    const meters = current.streams.map((stream) => {
+      const meter = audio.createAnalyser();
+      audio.createMediaStreamSource(stream).connect(meter);
+      return meter;
+    });
+    await audio.resume();
+    if (current !== preview) return;
+    const samples = new Float32Array(meters[0].fftSize);
+    current.timer = setInterval(() => {
+      const levels = meters.map((meter) => {
+        meter.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (const sample of samples) sum += sample * sample;
+        return Math.sqrt(sum / samples.length);
+      });
+      send({ type: "preview", id, levels });
+    }, 100);
+    await done;
+  } catch {
+    if (current !== preview) return;
+    window.meetingStopPreview(id);
+    return online ? "试音失败，请检查麦克风和电脑声音录制权限" : "试音失败，请检查麦克风和录音权限";
+  }
+};
+
+async function openStreams() {
+  if (preview) window.meetingStopPreview(preview.id);
+  const next = [];
+  await acquireStreams({ online, deviceId: options.deviceId }, next);
+  for (const [index, stream] of next.entries()) {
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        ended[index] = true;
+        const name = index === 0 ? "麦克风" : "电脑声音";
+        needsAttention = `${name}已断开；另一路仍在保存，可重新连接或结束录音`;
+        sendState();
+        if (ended[0] && (ended[1] || !online)) {
+          fail(new Error("所有声音输入都已断开，请结束录音以保存已录部分"), { keepStore: true });
+        }
+      };
+      track.onmute = () => {
+        needsAttention = `${index === 0 ? "麦克风" : "电脑声音"}暂时无数据，请检查设备`;
+        sendState();
+      };
+      track.onunmute = () => {
+        needsAttention = "";
+        sendState();
+      };
+    }
+  }
+  streams = next;
+  ended.fill(false);
 }
 
 function stopTracks() {

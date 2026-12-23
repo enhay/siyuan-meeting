@@ -150,20 +150,47 @@ async function insertLocalAssets(localPaths, docId) {
   return data?.succMap || {};
 }
 
-async function listMeetingDocs(limit = 200) {
+async function listMeetingDocs(limit = 200, query = "", offset = 0) {
   const take = Math.max(1, Math.min(2000, Number(limit) || 200));
   // Join the attribute index instead of matching the whole IAL string; this
   // avoids false positives and, more importantly, avoids pulling the full
   // pre-meeting-notes attribute for every meeting in the list.
+  // Rank a single matching block per meeting before paging. Search literal
+  // content only, never the IAL, recording placeholders or navigation links.
+  const term = sqlString(query);
+  const hits = query ? `JOIN (
+    SELECT meeting, block, kind, excerpt FROM (
+      SELECT roots.meeting, x.id AS block,
+        CASE WHEN x.type='d' THEN 'title' ELSE roots.kind END AS kind,
+        substr(x.content, max(1, instr(lower(x.content),lower(${term}))-32), length(${term})+80) AS excerpt,
+        row_number() OVER (PARTITION BY roots.meeting ORDER BY
+          CASE WHEN x.type='d' THEN 0 WHEN roots.kind='summary' THEN 1 WHEN roots.kind='notes' THEN 2 ELSE 3 END,
+          x.created, x.id) AS priority
+      FROM (
+        SELECT block_id AS meeting, block_id AS doc, 'notes' AS kind
+        FROM attributes WHERE name='custom-meeting-id'
+        UNION ALL
+        SELECT p.value, p.block_id, c.value FROM attributes p
+        JOIN attributes c ON c.block_id=p.block_id AND c.name='custom-meeting-child'
+        WHERE p.name='custom-meeting-parent' AND c.value IN ('summary','transcript')
+      ) roots JOIN blocks x ON x.root_id=roots.doc
+      WHERE (x.type<>'d' OR x.id=roots.meeting)
+        AND instr(lower(x.content),lower(${term}))>0
+        AND NOT EXISTS (SELECT 1 FROM attributes skip WHERE skip.block_id=x.id
+          AND skip.name IN ('custom-meeting-navigation','custom-transcript-notice','custom-recording-id'))
+    ) WHERE priority=1
+  ) hit ON hit.meeting=b.id` : "";
   const rows = await sql(
-    `SELECT b.id, b.content, b.box, b.created, b.updated
+    `SELECT b.id, b.content, b.box, b.created, b.updated${query ? ", hit.block, hit.kind, hit.excerpt" : ""}
       FROM blocks b
       JOIN attributes a ON a.block_id=b.id AND a.name='custom-meeting-id'
       LEFT JOIN attributes f ON f.block_id=b.id AND f.name='custom-meeting-first-recorded'
+      LEFT JOIN attributes s ON s.block_id=b.id AND s.name='custom-meeting-started'
+      ${hits}
       WHERE b.type='d'
       GROUP BY b.id
-      ORDER BY COALESCE(NULLIF(f.value,''), b.created) DESC
-      LIMIT ${take}`,
+      ORDER BY COALESCE(NULLIF(f.value,''), NULLIF(s.value,''), b.created) DESC, b.id DESC
+      LIMIT ${take} OFFSET ${Math.max(0, Math.trunc(offset))}`,
   );
   if (!rows.length) return [];
   const names = [
@@ -176,7 +203,7 @@ async function listMeetingDocs(limit = 200) {
   const ids = rows.map((row) => sqlString(row.id)).join(",");
   const attrRows = await sql(
     `SELECT block_id, name, value FROM attributes
-      WHERE block_id IN (${ids}) AND name IN (${names.map(sqlString).join(",")})`,
+      WHERE block_id IN (${ids}) AND name IN (${names.map(sqlString).join(",")}) LIMIT -1`,
   );
   const attrsById = new Map();
   for (const attr of attrRows) {
@@ -190,6 +217,7 @@ async function listMeetingDocs(limit = 200) {
         id: row.id,
         title: row.content,
         notebookId: row.box,
+        ...(query ? { hit: { view: row.kind, blockId: row.block, excerpt: row.excerpt, query } } : {}),
         meetingId: attrs["custom-meeting-id"] || "",
         startedAt: attrs["custom-meeting-started"] || "",
         firstRecordedAt: attrs["custom-meeting-first-recorded"] || "",

@@ -197,8 +197,8 @@ async function getMeeting(docId) {
   return meetingFrom(row, attrs);
 }
 
-async function listMeetings(limit = 200) {
-  return api.listMeetingDocs(limit);
+async function listMeetings(limit = 200, query = "", offset = 0) {
+  return api.listMeetingDocs(limit, query, offset);
 }
 
 async function markStatus(docId, status) {
@@ -457,14 +457,16 @@ async function readTranscript(meeting) {
   return { transcriptId: transcript.id, segments };
 }
 
-async function renameTranscriptSpeaker(meeting, oldLabel, nextLabel) {
+async function renameTranscriptSpeaker(meeting, oldLabel, nextLabel, targets) {
   const label = String(nextLabel || "").trim();
   if (!label || /[\r\n：:]/u.test(label)) throw new Error("名称不能为空，也不能包含换行或冒号");
   if (label === oldLabel) return;
   const transcript = await findChild(meeting.id, "transcript");
   if (!transcript) throw new Error("还没有转写内容");
   const blocks = (await api.listBlocksWithAttr(transcript.id, ATTR.transcriptLabel))
-    .filter((block) => block.attrs[ATTR.transcriptLabel] === oldLabel && block.attrs[ATTR.transcriptNotice] !== "1");
+    .filter((block) => (!targets || targets.has(block.id)) && block.attrs[ATTR.transcriptLabel] === oldLabel &&
+      block.attrs[ATTR.transcriptNotice] !== "1");
+  if (targets && blocks.length !== targets.size) throw new Error("说话人标签已变化，请重新选择修改范围。");
   for (const block of blocks) {
     const source = await api.post("/api/block/getBlockKramdown", { id: block.id });
     const attrs = await api.getBlockAttrs(block.id);

@@ -119,4 +119,17 @@ class SummaryTemplateStore {
   }
 }
 
-module.exports = { BUILTIN_TEMPLATES, getSummaryTemplate, SummaryTemplateStore, validateTemplate };
+function templateOutline(markdown) {
+  let fence = "";
+  const headings = [];
+  for (const line of markdown.split(/\r?\n/)) {
+    const delimiter = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (delimiter?.startsWith(fence) && line.trim() === delimiter) fence = "";
+    } else if (delimiter) fence = delimiter;
+    else if (/^ {0,3}##[ \t]+\S/.test(line)) headings.push(line.trim());
+  }
+  return headings;
+}
+
+module.exports = { templateOutline, BUILTIN_TEMPLATES, getSummaryTemplate, SummaryTemplateStore, validateTemplate };

@@ -12,6 +12,11 @@ const open = document.getElementById("open");
 const message = document.getElementById("message");
 const captions = document.getElementById("captions");
 const captionToggle = document.getElementById("caption-toggle");
+const historyLines = document.getElementById("caption-history");
+const interimLines = document.getElementById("caption-interim");
+const captionNotice = document.getElementById("caption-notice");
+const latest = document.getElementById("caption-latest");
+const controls = document.getElementById("controls");
 const STICK_COUNT = 5;
 function icon(name, size = 14) {
   return `<svg width="${size}" height="${size}" aria-hidden="true"><use href="#iconMeeting${name}"></use></svg>`;
@@ -28,10 +33,9 @@ let state = {
   saveFailed: false,
   captions: { available: false, visible: false, online: false, notice: "" },
 };
-// Captions are display-only: the last few final sentences plus each audio
-// channel's sentence still being recognised.
-let finals = [];
-let interim = new Map();
+const HISTORY_LIMIT = 200;
+let following = true;
+const interim = new Map();
 let stickParams = [];
 let stopMode = "";
 let stopPaused = false;
@@ -127,6 +131,7 @@ function applyColors() {
 }
 
 function renderCaptions() {
+  const captionsVisible = body.classList.contains("has-captions");
   const { available, visible, notice } = state.captions || {};
   body.classList.toggle("has-caption-toggle", Boolean(available));
   body.classList.toggle("has-captions", Boolean(visible));
@@ -135,40 +140,58 @@ function renderCaptions() {
   captionToggle.setAttribute("aria-label", label);
   captionToggle.title = label;
   captionToggle.setAttribute("aria-pressed", visible ? "true" : "false");
-  if (!available) {
-    finals = [];
-    interim = new Map();
-  }
+  body.classList.toggle("opens-below", Boolean(state.below));
+  controls.style.transform = `translateX(${state.controlOffset || 0}px)`;
   if (!visible) {
-    captions.replaceChildren();
+    latest.hidden = true;
+    following = true;
     return;
   }
-  const lines = [...finals, ...[...interim.keys()].sort().map((key) => ({ ...interim.get(key), pending: true }))];
-  if (!lines.length) {
-    const line = document.createElement("p");
-    line.className = "caption is-pending is-notice";
-    line.textContent = notice || "正在聆听…";
-    captions.replaceChildren(line);
-    return;
+  if (!historyLines.childElementCount && !interim.size) {
+    captionNotice.textContent = notice || "正在聆听…";
   }
-  captions.replaceChildren(...lines.map((item) => {
-    const line = document.createElement("p");
-    line.className = item.pending ? "caption is-pending" : "caption";
-    line.textContent = item.label ? `${item.label}：${item.text}` : item.text;
-    return line;
-  }));
+  if (following && !captionsVisible) scrollToLatest();
 }
+
+function scrollToLatest() {
+  following = true;
+  latest.hidden = true;
+  captions.scrollTop = captions.scrollHeight;
+}
+
+captions.addEventListener("scroll", () => {
+  if (!state.captions?.visible) return;
+  following = captions.scrollHeight - captions.scrollTop - captions.clientHeight <= 1;
+  latest.hidden = following;
+});
+latest.addEventListener("click", scrollToLatest);
 
 function onCaption(caption) {
   if (!state.captions?.available) return;
   const key = Number(caption.channel) || 0;
-  interim.delete(key);
-  if (caption.final) {
-    if (caption.text) finals = [...finals, { label: caption.label, text: caption.text }].slice(-3);
-  } else if (caption.text) {
-    interim.set(key, { label: caption.label, text: caption.text });
+  const line = interim.get(key) || document.createElement("p");
+  line.textContent = caption.label ? `${caption.label}：${caption.text}` : caption.text;
+  if (caption.final || !caption.text) {
+    interim.delete(key);
+    if (caption.text) {
+      line.className = "caption";
+      historyLines.append(line);
+      if (historyLines.childElementCount > HISTORY_LIMIT) {
+        const first = historyLines.firstElementChild;
+        const offset = following ? 0 : captions.scrollTop - first.offsetHeight;
+        first.remove();
+        if (!following) captions.scrollTop = offset;
+      }
+    } else {
+      line.remove();
+    }
+  } else if (!interim.has(key)) {
+    line.className = "caption is-pending";
+    interim.set(key, line);
+    interimLines.append(line);
   }
-  renderCaptions();
+  captionNotice.hidden = Boolean(historyLines.childElementCount || interim.size);
+  if (following && state.captions.visible) scrollToLatest();
 }
 
 function render() {
@@ -279,7 +302,18 @@ ipcRenderer.on(channel, (_, next) => {
     onCaption(next.caption);
     return;
   }
-  state = { ...state, ...(next || {}) };
+  const changedRecording = next.recordingId !== state.recordingId;
+  if (changedRecording || (next.phase !== state.phase && ["idle", "saving", "saved"].includes(next.phase))) {
+    historyLines.replaceChildren();
+    following = true;
+    latest.hidden = true;
+  }
+  if (changedRecording || (state.captions.available && !next.captions.available)) {
+    interim.clear();
+    interimLines.replaceChildren();
+  }
+  captionNotice.hidden = Boolean(historyLines.childElementCount || interim.size);
+  state = { ...state, ...next };
   render();
 });
 

@@ -5,10 +5,12 @@ const api = require("./siyuan-api");
 const store = require("./meeting-store");
 const { randomUUID, isAssetPath, formatSeconds } = require("./util");
 
+const supportedAudio = /\.(m4a|mp3|wav)$/i;
+
 function audioFormat(name) {
-  const format = String(name).split(".").pop().toLowerCase();
-  if (!["m4a", "mp3", "wav"].includes(format)) throw new Error("请选择 M4A、MP3 或 WAV 录音文件");
-  return format;
+  const match = supportedAudio.exec(name);
+  if (!match) throw new Error("请选择 M4A、MP3 或 WAV 录音文件");
+  return match[1].toLowerCase();
 }
 
 // Read container metadata without decoding hours of Apple Voice Memos into RAM.
@@ -110,7 +112,7 @@ function formatFileSize(bytes) {
   return `${value} B`;
 }
 
-function openImport(meeting, onImported = () => {}) {
+function openImport(meeting, onImported = () => {}, initialFile) {
   const dialog = new Dialog({ title: "添加已有录音", width: "480px", content: `
     <div class="b3-dialog__content meeting-import">
       <label class="meeting-import__picker">
@@ -133,8 +135,7 @@ function openImport(meeting, onImported = () => {}) {
   const cancel = root.querySelector('[data-action="cancel"]');
   cancel.onclick = () => dialog.destroy();
   let ticket, busy = false;
-  input.onchange = () => {
-    const file = input.files[0];
+  function select(file) {
     ticket = file ? { file } : null;
     button.disabled = !ticket;
     if (file) {
@@ -146,7 +147,14 @@ function openImport(meeting, onImported = () => {}) {
     }
     status.textContent = "";
     delete status.dataset.state;
-  };
+  }
+  input.onchange = () => select(input.files[0]);
+  if (initialFile) {
+    const transfer = new DataTransfer();
+    transfer.items.add(initialFile);
+    input.files = transfer.files;
+    select(initialFile);
+  }
   button.onclick = async () => {
     if (!ticket || busy) return;
     busy = true;
@@ -170,4 +178,35 @@ function openImport(meeting, onImported = () => {}) {
   return dialog;
 }
 
-module.exports = { audioFormat, m4aDuration, inspectAudio, importRecording, openImport };
+function bindAudioImport(root, open) {
+  const editable = "input, textarea, select, [contenteditable], .protyle, .meeting-editor, .meeting-transcript-native-editor, .meeting-summary-editor";
+  const clear = () => root.classList.remove("is-audio-drop");
+  root.tabIndex = -1;
+  root.addEventListener("dragover", (event) => {
+    const items = Array.from(event.dataTransfer.items).filter((item) => item.kind === "file");
+    if (event.target.closest(editable) || items.length !== 1 ||
+        (items[0].type && !/^audio\//i.test(items[0].type) && items[0].type !== "video/mp4")) {
+      clear();
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    root.classList.add("is-audio-drop");
+  });
+  root.addEventListener("dragleave", (event) => {
+    if (!root.contains(event.relatedTarget)) clear();
+  });
+  function receive(event) {
+    clear();
+    if (event.defaultPrevented || event.target.closest(editable)) return;
+    const files = (event.clipboardData || event.dataTransfer).files;
+    if (files.length !== 1 || !supportedAudio.test(files[0].name)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open(files[0]);
+  }
+  root.addEventListener("paste", receive);
+  root.addEventListener("drop", receive);
+}
+
+module.exports = { audioFormat, m4aDuration, inspectAudio, importRecording, openImport, bindAudioImport };

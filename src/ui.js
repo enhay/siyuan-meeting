@@ -3,11 +3,13 @@
 const { Menu, Dialog, showMessage, openSetting, Protyle } = require("siyuan");
 const { observeTheme, playbackMeter, spectrum } = require("./spectrum");
 const api = require("./siyuan-api");
-const { openImport } = require("./audio-import");
+const { openImport, bindAudioImport } = require("./audio-import");
+const { scanImport } = require("./import-waveform");
 const { parseCosEndpoint } = require("./cloud");
 const meetingStore = require("./meeting-store");
 const { parseHotwords, effectiveHotwords, validateHotwords } = require("./hotwords");
 const prompts = require("./prompts");
+const { templateOutline } = require("./summary-templates");
 const { createTemplatePicker, createTemplateManager, openTemplateManager } = require("./template-ui");
 const ai = require("./ai");
 const { secret } = require("./transcription");
@@ -25,7 +27,6 @@ const {
   isBlockId,
 } = require("./util");
 
-const SPEAKER_COLORS = 6;
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const MEETING_VIEWS = ["summary", "notes", "transcript"];
 
@@ -445,6 +446,7 @@ function mountMeetingTab(plugin, tab) {
         <div class="meeting-transcript-reader" data-field="transcript-reader" tabindex="0" aria-label="转写阅读区">
           <div class="meeting-transcript-section" data-section="transcript"></div>
         </div>
+        <button type="button" hidden class="meeting-btn meeting-return" data-action="return-current"></button>
         <div class="meeting-transcript-native-editor" data-field="transcript-editor" hidden></div>
       </section>
     </div>`;
@@ -491,7 +493,8 @@ function mountMeetingTab(plugin, tab) {
     activeMatch: -1,
     followPlayback: true,
     followLive: true,
-    transcriptRows: [],
+    transcriptRows: new Map(),
+    playing: [],
     playbackKey: "",
     transcriptScrollTop: 0,
     peaks: null,
@@ -568,6 +571,37 @@ function mountMeetingTab(plugin, tab) {
   });
   onCleanup(unsubscribe);
 
+  let pendingHit = tab.data?.hit;
+  if (pendingHit) delete tab.data.hit;
+  let ready = false;
+  tab.meetingHit = (hit) => {
+    if (!ready) { pendingHit = hit; return; }
+    if (!MEETING_VIEWS.includes(hit.view)) return;
+    if (hit.view === "transcript") {
+      const target = state.transcript.find((item) => item.blockId === hit.blockId);
+      if (target && state.recordings.some((recording) => recording.recordingId === target.recordingId && !recording.deleted)) {
+        state.selectedRecordingId = target.recordingId;
+      }
+      state.transcriptEditing = false;
+      state.followPlayback = state.followLive = false;
+      field("transcript-search").value = state.transcriptQuery = hit.query;
+    }
+    setMeetingView(state, hit.view);
+    requestAnimationFrame(() => {
+      if (state.destroyed) return;
+      if (hit.view === "transcript") {
+        const index = state.transcriptMatches.findIndex((match) => match.blockId === hit.blockId);
+        if (index >= 0) navigateTranscriptMatch(state, index - state.activeMatch);
+        else {
+          const node = state.transcriptRows.get(hit.blockId);
+          if (node) revealTranscriptNode(state, node);
+        }
+      } else if (isBlockId(hit.blockId)) {
+        root.querySelector(`[data-node-id="${hit.blockId}"]`)?.scrollIntoView({ block: "center" });
+      }
+    });
+  };
+  onCleanup(() => { delete tab.meetingHit; });
   const onSeek = (seek) => {
     if (state.destroyed || seek?.docId !== docId || !state.meeting) return;
     plugin.controller.consumeSeek(docId);
@@ -711,19 +745,21 @@ function mountMeetingTab(plugin, tab) {
     root.querySelector(".meeting-recording-menu summary").focus();
   });
 
-  action("import-audio").addEventListener("click", () => {
+  function addAudio(file) {
     if (!state.meeting?.isMeeting) return;
     root.querySelector(".meeting-recording-menu").open = false;
-    const dialog = openImport(state.meeting, () => refreshAll(state));
+    const dialog = openImport(state.meeting, () => refreshAll(state), file);
     onCleanup(() => dialog.destroy());
-  });
+  }
+  action("import-audio").addEventListener("click", () => addAudio());
+  bindAudioImport(root, addAudio);
   action("start").addEventListener("click", () => void startFromMeeting(state));
   action("pause").addEventListener("click", () => void togglePause(state));
   action("stop").addEventListener("click", () => void stopMeeting(state));
   action("more").addEventListener("click", () => openMoreMenu(state));
   const reader = field("transcript-reader");
   reader.addEventListener("scroll", () => {
-    if (reader.scrollTop < state.transcriptScrollTop - 1) {
+    if (Math.abs(reader.scrollTop - state.transcriptScrollTop) > 1) {
       if (isLiveTranscript(state)) state.followLive = false;
       else state.followPlayback = false;
       renderTranscriptTools(state);
@@ -755,11 +791,12 @@ function mountMeetingTab(plugin, tab) {
     const live = isLiveTranscript(state);
     if (live) state.followLive = !state.followLive;
     else state.followPlayback = !state.followPlayback;
-    state.playbackKey = "";
+    state.playbackKey = null;
     renderTranscriptTools(state);
     if (live && state.followLive) scrollTranscriptTo(state, reader.scrollHeight);
-    else updatePlaybackTranscript(state);
+    else updatePlaybackTranscript(state, true);
   };
+  action("return-current").onclick = () => action("follow").click();
   action("copy-transcript").onclick = () => void copyTranscriptText(state);
   action("edit-transcript").onclick = () => void toggleTranscriptEditor(state);
   reader.addEventListener("contextmenu", (event) => {
@@ -767,6 +804,16 @@ function mountMeetingTab(plugin, tab) {
     event.preventDefault();
     openTranscriptMenu(state, event, reader);
   });
+  root.addEventListener("keydown", (event) => {
+    if (!(event.ctrlKey || event.metaKey) || !event.altKey || event.shiftKey || event.isComposing ||
+        !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const i = MEETING_VIEWS.indexOf(resolveMeetingView(state));
+    const next = MEETING_VIEWS[(i + (event.key === "ArrowLeft" ? -1 : 1) + MEETING_VIEWS.length) % MEETING_VIEWS.length];
+    setMeetingView(state, next);
+    root.querySelector(`[data-view="${next}"][role="tab"]`).focus();
+  }, true);
   root.addEventListener("keydown", (event) => {
     if (resolveMeetingView(state) !== "transcript" || state.transcriptEditing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
@@ -880,6 +927,8 @@ function mountMeetingTab(plugin, tab) {
       renderChrome(state, field, action);
       renderMeetingView(state);
       renderBanners(state);
+      ready = true;
+      if (pendingHit) tab.meetingHit(pendingHit);
       await plugin.transcription.resumePending(state.meeting);
       const pendingSeek = plugin.controller.consumeSeek(docId);
       if (pendingSeek) {
@@ -902,6 +951,7 @@ function mountMeetingTab(plugin, tab) {
         // ignore cleanup errors
       }
     });
+    state.player?.stopScan?.();
     state.player?.spectrumView?.dispose();
     state.meter?.dispose();
     clearTimeout(state.searchTimer);
@@ -937,6 +987,7 @@ async function renameFromInput(state, input) {
   try {
     const next = await state.controller.renameMeeting(state.docId, title);
     state.meeting.title = next;
+    state.materialDirty = true;
     state.tab.tab?.updateTitle?.(next);
   } catch (error) {
     input.value = state.meeting?.title || "";
@@ -1331,7 +1382,7 @@ async function applySeekToMeeting(state, seek) {
     if (state.destroyed || state.audio.dataset.recordingId !== seek.recordingId || isLiveTranscript(state)) return;
     try {
       state.audio.currentTime = Math.max(0, Number(seek.startMs || 0) / 1000);
-      state.playbackKey = "";
+      state.playbackKey = null;
       void playAudio(state);
     } catch {
       // the asset may not be playable on this device
@@ -1462,6 +1513,7 @@ function renderRecordings(state, section = state.root.querySelector('[data-secti
     selected?.peaksStale !== previous?.peaksStale || selected?.seconds !== previous?.seconds;
   if (recreate) {
     state.waveObserver?.disconnect();
+    state.player?.stopScan?.();
     state.player?.spectrumView?.dispose();
     state.player = null;
     playerSection?.replaceChildren();
@@ -1714,7 +1766,10 @@ function playerView(state, recording) {
     }
     state.audio.playbackRate = state.playbackRate;
   }
-  state.peaks = recording.peaksStale ? null : state.controller.readPeaks(recording);
+  const split = !recording.source && !recording.peaksStale && recording.channels === 2;
+  state.meter.center(split);
+  const cacheable = !recording.peaksStale && /^[\w-]+$/.test(recording.recordingId);
+  state.peaks = cacheable ? state.controller.readPeaks(recording) : null;
 
   const row = h("div", "meeting-player__row");
   const play = h("button", "meeting-player__play");
@@ -1742,6 +1797,7 @@ function playerView(state, recording) {
   seek.step = "100";
   seek.value = "0";
   seek.setAttribute("aria-label", "回听位置");
+  if (split) seek.setAttribute("aria-description", "上方为麦克风，下方为电脑声音");
   seek.oninput = () => {
     state.audio.currentTime = Number(seek.value) / 1000;
     updatePlayer(state, true);
@@ -1798,7 +1854,18 @@ function playerView(state, recording) {
   controls.append(row, frequency);
   wrapper.append(controls);
   const spectrumView = spectrum(frequency, state.meter.read, 8);
-  state.player = { bars: [], spectrumView, frequency, play, canvas, title, times, marks, recording, seek, cursor };
+  state.player = { bars: [], split, spectrumView, frequency, play, canvas, title, times, marks, recording, seek, cursor };
+  function scanVisibleImport() {
+    if (state.peaks || state.player.stopScan || recording.source !== "import" || !recording.assetPath || !canvas.clientWidth) return;
+    state.player.stopScan = scanImport(state.audio.src, (peaks, complete) => {
+      if (state.destroyed || state.player?.canvas !== canvas) return;
+      state.peaks = peaks;
+      wave.removeAttribute("title");
+      if (complete && cacheable) state.controller.savePeaks(recording.recordingId, peaks);
+      layoutWaveform(state);
+      updatePlayer(state);
+    });
+  }
   wrapper.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     openPlayerMenu(state, event, recording);
@@ -1809,7 +1876,8 @@ function playerView(state, recording) {
     updatePlayer(state);
   });
   state.waveObserver = new ResizeObserver(() => {
-    if (state.player?.canvas !== canvas) return;
+    if (state.destroyed || state.player?.canvas !== canvas) return;
+    scanVisibleImport();
     layoutWaveform(state);
     updatePlayer(state);
   });
@@ -1862,7 +1930,7 @@ function layoutWaveform(state) {
   canvas.height = Math.round(height * dpr);
   canvas.style.height = `${height}px`;
   const points = state.peaks?.points;
-  player.bars = points?.length ? waveformBars(points, Math.max(1, Math.floor(width / 4))) : [];
+  player.bars = points?.length ? waveformBars(points, Math.max(1, Math.floor(width / 4)), player.split) : [];
 
   const marks = player.marks;
   marks.replaceChildren();
@@ -1911,11 +1979,22 @@ function drawWaveform(state, progress) {
   }
   const spacing = width / bars;
   const barWidth = Math.min(2, spacing * 0.5);
+  const systemColor = styles.getPropertyValue("--b3-theme-secondary").trim() || "#dc8751";
   for (let index = 0; index < bars; index++) {
     const fraction = (index + 0.5) / bars;
     const value = peaks[index];
-    const heightValue = Math.max(2, Math.min(1, value) * (height - 4));
     const x = index * spacing + (spacing - barWidth) / 2;
+    if (player.split) {
+      const half = height / 2;
+      context.globalAlpha = fraction <= progress ? 1 : 0.42;
+      context.fillStyle = played;
+      context.fillRect(x, half, barWidth, -Math.max(1, value[0] * (half - 1)));
+      context.fillStyle = systemColor;
+      context.fillRect(x, half, barWidth, Math.max(1, value[1] * (half - 1)));
+      context.globalAlpha = 1;
+      continue;
+    }
+    const heightValue = Math.max(2, Math.min(1, value) * (height - 4));
     const y = (height - heightValue) / 2;
     context.fillStyle = fraction <= progress ? played : muted;
     context.beginPath();
@@ -2024,6 +2103,9 @@ function renderTranscriptTools(state) {
   const follow = find("follow");
   follow.textContent = live ? "跟随最新" : "跟随播放";
   follow.setAttribute("aria-pressed", String(live ? state.followLive : state.followPlayback));
+  const back = find("return-current");
+  back.hidden = noSearch || search || (live ? state.followLive : state.followPlayback || !state.audio.getAttribute("src"));
+  back.textContent = live ? "回到最新" : "回到当前播放";
   follow.disabled = editing || search;
   follow.title = search ? "清空搜索后可跟随" : live ? "向上阅读会暂停跟随，点击可恢复" : "播放时跟随当前段落，向上阅读会暂停跟随";
 }
@@ -2043,25 +2125,38 @@ function revealTranscriptNode(state, node) {
 }
 
 function updatePlaybackTranscript(state, seeking = false) {
-  const active = new Set(playbackSegments(state.transcript, state.audio.dataset.recordingId, state.audio.currentTime * 1000).map((segment) => segment.blockId));
-  for (const row of state.transcriptRows) row.node.dataset.playbackCurrent = String(active.has(row.segment.blockId));
-  const key = Array.from(active).join(":");
-  if (key !== state.playbackKey && (seeking || !state.audio.paused) && state.followPlayback && !state.transcriptQuery.trim() &&
-      resolveMeetingView(state) === "transcript" && !state.transcriptEditing) {
-    const row = state.transcriptRows.find((item) => active.has(item.segment.blockId));
-    if (row) revealTranscriptNode(state, row.node);
+  const playing = playbackSegments(state.transcript, state.audio.dataset.recordingId, state.audio.currentTime * 1000)
+    .map((segment) => segment.blockId);
+  const key = playing.join(":");
+  if (key === state.playbackKey && !seeking) return;
+  for (const id of state.playing) {
+    const node = state.transcriptRows.get(id);
+    if (node && !playing.includes(id)) delete node.dataset.playbackCurrent;
   }
+  for (const id of playing) {
+    const node = state.transcriptRows.get(id);
+    if (node && !state.playing.includes(id)) node.dataset.playbackCurrent = "true";
+  }
+  if ((seeking || !state.audio.paused) && state.followPlayback && !state.transcriptQuery.trim() &&
+      resolveMeetingView(state) === "transcript" && !state.transcriptEditing) {
+    const active = playing[0] || (seeking && state.transcript.findLast((item) => !item.notice &&
+      item.recordingId === state.audio.dataset.recordingId && item.startMs <= state.audio.currentTime * 1000)?.blockId);
+    const node = state.transcriptRows.get(active);
+    if (node) revealTranscriptNode(state, node);
+  }
+  state.playing = playing;
   state.playbackKey = key;
 }
 
 function navigateTranscriptMatch(state, direction) {
   const matches = state.transcriptMatches;
   if (!matches.length) return;
+  const previous = state.matchNodes[state.activeMatch];
+  if (previous) previous.dataset.searchCurrent = "false";
   state.activeMatch = (Math.max(0, state.activeMatch) + direction + matches.length) % matches.length;
-  const marks = state.root.querySelectorAll("[data-search-match]");
-  marks.forEach((mark, index) => { mark.dataset.searchCurrent = String(index === state.activeMatch); });
-  const node = marks[state.activeMatch];
-  if (node) revealTranscriptNode(state, node);
+  const node = state.matchNodes[state.activeMatch];
+  node.dataset.searchCurrent = "true";
+  revealTranscriptNode(state, node);
   renderTranscriptTools(state);
 }
 
@@ -2156,7 +2251,9 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
   });
   const retained = previousMatch ? state.transcriptMatches.findIndex((match) => match.blockId === previousMatch.blockId && match.start === previousMatch.start) : -1;
   state.activeMatch = state.transcriptMatches.length ? Math.max(0, retained) : -1;
-  state.transcriptRows = [];
+  state.transcriptRows.clear();
+  state.playing = [];
+  state.matchNodes = [];
   section.replaceChildren();
   const feedbackArea = h("div", "meeting-task-feedback");
   section.append(feedbackArea);
@@ -2213,6 +2310,7 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     return;
   }
 
+  const colors = new Map();
   const groups = new Map();
   for (const segment of visible) {
     if (!groups.has(segment.recordingId)) groups.set(segment.recordingId, []);
@@ -2225,51 +2323,68 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     const title = h("div", "meeting-transcript-group__title", recording.orphaned ? "录音已移除" : recordingTitle(recording.index));
     if (!recording.orphaned) title.append(h("span", "meeting-transcript-group__meta", recordingRange(recording)));
     group.append(title);
+    let previous, paragraph, paragraphLength;
+    const breaks = [
+      ...(recording.events || []).filter((item) => ["pause", "gap"].includes(item.type)).map((item) => item.elapsedMs),
+      ...(recording.gaps || []).map((item) => item.startMs),
+      ...state.transcript.filter((item) => item.notice && item.recordingId === recording.recordingId).map((item) => item.startMs),
+    ];
     for (const segment of segments) {
-      const row = h("div", "meeting-transcript-row");
-      row.dataset.blockId = segment.blockId;
-      state.transcriptRows.push({ segment, node: row });
-      const seek = h(
-        "button",
-        "meeting-transcript-time",
-        formatDuration(segment.startMs),
-      );
-      seek.type = "button";
-      const actual = actualTimeFor(recording, segment.startMs);
-      seek.disabled = live || !recording.assetPath;
-      seek.title = live ? "结束保存后可回听" : `${actual ? `${actual} · ` : ""}点击回听`;
-      seek.onclick = () => {
-        void applySeekToMeeting(state, { recordingId: recording.recordingId, startMs: segment.startMs });
-      };
-      const body = h("div", "meeting-transcript-body");
-      const speaker = h(
-        "button",
-        `meeting-transcript-speaker speaker-${Number(segment.speaker || 0) % SPEAKER_COLORS}`,
-        segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`,
-      );
-      speaker.type = "button";
-      speaker.disabled = live || Boolean(segment.notice);
-      speaker.title = "重命名本场会议中的同名标签";
-      speaker.onclick = () => renameTranscriptSpeaker(state, segment);
+      const label = segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`;
+      const continued = previous && previous.speakerLabel === label &&
+        segment.startMs - previous.endMs <= 3000 && paragraphLength + segment.text.length <= 240 &&
+        !breaks.some((at) => previous.startMs < at && at <= segment.startMs);
+      previous = { speakerLabel: label, startMs: segment.startMs, endMs: segment.endMs };
       const text = h("span", "meeting-transcript-text");
+      text.dataset.blockId = segment.blockId;
+      state.transcriptRows.set(segment.blockId, text);
+      if (!continued) {
+        paragraphLength = 0;
+        const row = h("div", "meeting-transcript-row");
+        const seek = h(
+          "button",
+          "meeting-transcript-time",
+          formatDuration(segment.startMs),
+        );
+        seek.type = "button";
+        const actual = actualTimeFor(recording, segment.startMs);
+        seek.disabled = live || !recording.assetPath;
+        seek.title = live ? "结束保存后可回听" : `${actual ? `${actual} · ` : ""}点击回听`;
+        seek.onclick = () => {
+          void applySeekToMeeting(state, { recordingId: recording.recordingId, startMs: segment.startMs });
+        };
+        const body = h("div", "meeting-transcript-body");
+        const speaker = h("button", "meeting-transcript-speaker", label);
+        speaker.type = "button";
+        speaker.disabled = live || Boolean(segment.notice);
+        if (!colors.has(label)) colors.set(label, colors.size);
+        speaker.style.setProperty("--speaker-hue", String((colors.get(label) * 137.508 + 250) % 360));
+        speaker.title = "修改说话人";
+        speaker.onclick = () => renameTranscriptSpeaker(state, segment);
+        paragraph = h("div", "meeting-transcript-paragraph");
+        body.append(speaker, paragraph);
+        row.append(seek, body);
+        group.append(row);
+      } else if (/[a-z0-9]$/i.test(paragraph.textContent) && /^[a-z0-9]/i.test(segment.text)) {
+        paragraph.append(" ");
+      }
+      paragraphLength += segment.text.length;
       let offset = 0;
       for (const match of matchesByBlock.get(segment.blockId) || []) {
         text.append(document.createTextNode(segment.text.slice(offset, match.start)));
         const mark = h("mark", "", segment.text.slice(match.start, match.end));
-        mark.dataset.searchMatch = String(match.index);
+        state.matchNodes[match.index] = mark;
         mark.dataset.searchCurrent = String(match.index === state.activeMatch);
         text.append(mark);
         offset = match.end;
       }
       text.append(document.createTextNode(segment.text.slice(offset)));
-      body.append(speaker, text);
-      row.append(seek, body);
-      group.append(row);
+      paragraph.append(text);
     }
     section.append(group);
   }
   if (listening) section.append(listeningLine());
-  state.playbackKey = "";
+  state.playbackKey = null;
   renderTranscriptTools(state);
   if (!state.transcriptEditing) {
     if (live && state.followLive && !state.transcriptQuery.trim()) scrollTranscriptTo(state, reader.scrollHeight);
@@ -2309,11 +2424,24 @@ async function copyTranscriptText(state) {
 
 function openTranscriptMenu(state, event, reader) {
   const selection = window.getSelection?.();
-  const selectedText = selection && selection.rangeCount && reader.contains(selection.anchorNode)
+  const selectedText = selection && selection.rangeCount && reader.contains(selection.anchorNode) && reader.contains(selection.focusNode)
     ? selection.toString().trim()
     : "";
   const menu = new Menu("meeting-transcript-menu");
+  const start = selectedText ? selection.getRangeAt(0).startContainer : event.target;
+  const id = (start.nodeType === 1 ? start : start.parentElement)?.closest("[data-block-id]")?.dataset.blockId;
+  const segment = id && state.transcript.find((item) => item.blockId === id);
+  if (segment && !isLiveTranscript(state)) {
+    if (state.recordings.some((item) => item.recordingId === segment.recordingId && item.assetPath)) {
+      menu.addItem({ icon: "iconMeetingPlay", label: "从本句播放", click: () => void applySeekToMeeting(state, segment) });
+    }
+    menu.addItem({ label: "修改本句说话人", click: () => renameTranscriptSpeaker(state, segment) });
+  }
   if (selectedText) {
+    if (parseHotwords(selectedText).length) menu.addItem({
+      label: "加入本场热词",
+      click: () => state.addSelectedHotwords(selectedText),
+    });
     menu.addItem({
       icon: "iconMeetingCopy",
       label: "复制选中内容",
@@ -2330,11 +2458,16 @@ function openTranscriptMenu(state, event, reader) {
 
 function renameTranscriptSpeaker(state, segment) {
   const label = segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`;
-  const count = state.transcript.filter((item) => !item.notice && item.speakerLabel === label).length;
+  const same = state.transcript.filter((item) => !item.notice && item.speakerLabel === label);
+  const recording = same.filter((item) => item.recordingId === segment.recordingId);
   const dialog = new Dialog({
     title: "重命名说话人", width: "440px",
     content: `<div class="b3-dialog__content meeting-rename-speaker">
-      <p>修改本场会议中所有「${escapeHtml(label)}」标签，共 ${count} 处。请确认这些标签属于你要修改的说话人。</p>
+      <label>修改范围 <select class="b3-select" aria-label="修改范围">
+        <option value="one">仅当前句 · ${formatDuration(segment.startMs)}</option>
+        <option value="recording">本段录音同名标签（${recording.length} 处）</option>
+        <option value="meeting">本场会议同名标签（${same.length} 处）</option>
+      </select></label>
       <label>新的名称 <input class="b3-text-field" aria-label="新的说话人名称" value="${escapeHtml(label)}"></label>
       <p data-field="error" role="alert"></p>
       <div class="meeting-confirm__actions"><button type="button" class="b3-button b3-button--cancel">取消</button><button type="button" class="b3-button" data-action="save">保存名称</button></div>
@@ -2347,7 +2480,9 @@ function renameTranscriptSpeaker(state, segment) {
     if (save.disabled) return;
     save.disabled = true;
     try {
-      await meetingStore.renameTranscriptSpeaker(state.meeting, label, input.value);
+      const scope = dialog.element.querySelector("select").value;
+      const targets = scope === "meeting" ? same : scope === "recording" ? recording : [segment];
+      await meetingStore.renameTranscriptSpeaker(state.meeting, label, input.value, new Set(targets.map((item) => item.blockId)));
       state.materialDirty = true;
       await refreshTranscript(state);
       dialog.destroy();
@@ -2516,6 +2651,33 @@ function renderSummary(state) {
   toolbar.append(meta, actions);
   const insertAnchor = retainedEditor?.parentNode === section ? retainedEditor : null;
   section.insertBefore(toolbar, insertAnchor);
+  const basis = latest.basis;
+  if (basis?.originalTitle === state.meeting?.title && basis?.suggestedTitle && isTimeTitle(basis.originalTitle)) {
+    const apply = h("button", "meeting-link", `采用标题「${basis.suggestedTitle}」`);
+    apply.type = "button";
+    apply.onclick = async () => {
+      apply.disabled = true;
+      try {
+        const input = state.root.querySelector(".meeting-title");
+        const info = await meetingStore.getMeeting(state.docId);
+        if (state.destroyed || !apply.isConnected) return;
+        if (info.title !== basis.originalTitle || input.value !== basis.originalTitle ||
+            state.meeting.title !== basis.originalTitle || input === document.activeElement) {
+          throw new Error("会议标题已修改，请刷新会议");
+        }
+        input.value = basis.suggestedTitle;
+        await renameFromInput(state, input);
+        await safeRefreshMaterial(state);
+      } catch (error) {
+        showMessage(error.message, 5000, "error");
+      } finally {
+        apply.disabled = false;
+      }
+    };
+    const suggestion = h("div", "meeting-summary-state__notice");
+    suggestion.append(apply);
+    section.insertBefore(suggestion, insertAnchor);
+  }
   if (templateUnavailable) {
     section.insertBefore(h("p", "meeting-inline-notice", state.plugin.summaryTemplates.error || "此模板已不可用，请重新选择模板后再生成。"), insertAnchor);
   }
@@ -2565,11 +2727,17 @@ async function selectSummaryTemplate(state, templateId) {
   }
 }
 
-function currentSummaryBasis(state) {
+function isTimeTitle(title) {
+  return /^会议 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(title);
+}
+
+function currentSummaryBasis(state, hotwords) {
   const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
   if (!template) return null;
   return prompts.buildSummaryBasis(state.material, template, {
     onlyNotes: state.summaryOnlyNotes, recordingIds: state.summarySelectedIds,
+    hotwords: hotwords ?? (state.summaries[0]?.basis?.hotwords
+      ? effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting) : []),
   });
 }
 
@@ -2597,6 +2765,17 @@ function appendSummaryScope(state, container) {
   };
   notesOnly.append(checkbox, document.createTextNode("只用笔记"));
   scope.append(notesOnly);
+  const words = effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting);
+  if (words.length) {
+    const label = h("label", "meeting-summary-scope__item");
+    const include = document.createElement("input");
+    include.type = "checkbox";
+    const fingerprint = sha256(JSON.stringify(words));
+    include.checked = state.summaryHotwordConsent === fingerprint;
+    include.onchange = () => { state.summaryHotwordConsent = include.checked ? fingerprint : ""; };
+    label.append(include, document.createTextNode(`发送 ${words.length} 个热词给纪要 AI`));
+    scope.append(label);
+  }
   if (state.recordings.length > 1) {
     const pick = h("button", "meeting-link", "选择录音段");
     pick.onclick = () => openRecordingSelection(state);
@@ -2742,8 +2921,9 @@ function renderSummaryStreaming(state, section) {
 }
 
 function updateSummaryStream(state, content) {
-  if (state.summaryStream.trim()) {
-    content.innerHTML = `${safeMarkdown(state.summaryStream)}<span class="meeting-caret" aria-hidden="true"></span>`;
+  const text = state.summaryDraft?.markdown ?? ai.summaryOutput(state.summaryStream, state.suggestTitle, true).markdown;
+  if (text) {
+    content.innerHTML = `${safeMarkdown(text)}<span class="meeting-caret" aria-hidden="true"></span>`;
   } else {
     content.innerHTML = `<p class="meeting-pulse">正在整理会议内容…</p>`;
   }
@@ -2780,13 +2960,18 @@ async function generateSummary(state) {
     const budget = prompts.contextCharacterBudget(resolved?.model);
     const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
     if (!template) throw new Error("模板已不可用，请重新选择模板后再生成。");
-    const system = prompts.buildSystemPrompt({ date: new Date(), template });
-    const user = state.material.userPrompt;
-    const basis = currentSummaryBasis(state);
+    const material = state.material;
+    const suggestTitle = isTimeTitle(material.title);
+    state.suggestTitle = suggestTitle;
+    const system = prompts.buildSystemPrompt({ date: new Date(), template, suggestTitle });
+    const words = effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting);
+    const hotwords = state.summaryHotwordConsent === sha256(JSON.stringify(words)) ? words : [];
+    const user = prompts.withHotwords(material.userPrompt, hotwords);
+    const basis = currentSummaryBasis(state, hotwords);
     const characters = prompts.countNormalizedCharacters(`${system}\n${user}`);
     if (budget && characters > budget) {
       throw new Error(
-        `本次内容约 ${characters} 字，超过所选模型约 ${budget} 字的处理范围。请只用笔记或选择较少的录音段。`,
+        `本次内容约 ${characters} 字，超过所选模型约 ${budget} 字的处理范围。请${hotwords.length ? "取消发送热词、" : ""}只用笔记或选择较少的录音段。`,
       );
     }
     const sources = summarySourceText(state);
@@ -2825,7 +3010,14 @@ async function generateSummary(state) {
       },
     });
     if (abort.signal.aborted) throw new Error("已取消生成");
-    state.summaryDraft = { markdown: text, sources, generatedAt, expectedFingerprint, basis, receipt: {} };
+    const { markdown, title } = ai.summaryOutput(text, suggestTitle);
+    if (!markdown) throw new Error("AI 未返回纪要正文，请重新生成。");
+    if (title && title !== material.title) {
+      basis.originalTitle = material.title;
+      basis.suggestedTitle = title;
+      basis.suggestedNotes = material.notesFingerprintFor(title);
+    }
+    state.summaryDraft = { markdown, sources, generatedAt, expectedFingerprint, basis, receipt: {} };
     state.summarySaving = true;
     renderSummary(state);
     await saveSummaryDraft(state);
@@ -2944,19 +3136,54 @@ function renderFatal(state, error) {
 
 function openRecordingSettings(state) {
   state.recordingSettingsDialog?.destroy();
+  const online = state.mode === "online";
+  let preview;
   const dialog = new Dialog({
     title: "录音设备",
     width: "420px",
     content: `<div class="b3-dialog__content meeting-recording-settings">
       <label>麦克风设备<select class="b3-select" data-field="mic" aria-label="麦克风设备"></select></label>
       <button type="button" class="b3-button b3-button--outline" data-action="refresh-devices">刷新麦克风列表</button>
-      <p>会议模式可在开始录音按钮旁切换。设备选择用于下一段录音。</p>
+      <button type="button" class="b3-button" data-action="preview">试音</button>
+      <div data-field="preview" hidden>
+        <label>麦克风<meter class="fn__block" min="0" max="1" value="0"></meter></label>
+        ${online ? '<label>电脑声音<meter class="fn__block" min="0" max="1" value="0"></meter></label>' : ""}
+      </div>
     </div>`,
-    destroyCallback: () => { state.recordingSettingsDialog = null; },
+    destroyCallback: () => {
+      preview?.abort();
+      state.recordingSettingsDialog = null;
+    },
   });
   state.recordingSettingsDialog = dialog;
   const select = dialog.element.querySelector('[data-field="mic"]');
   const refresh = dialog.element.querySelector('[data-action="refresh-devices"]');
+  const test = dialog.element.querySelector('[data-action="preview"]');
+  const levels = dialog.element.querySelector('[data-field="preview"]');
+  const meters = levels.querySelectorAll("meter");
+  test.onclick = async () => {
+    if (preview) {
+      preview.abort();
+      return;
+    }
+    preview = new AbortController();
+    select.disabled = refresh.disabled = true;
+    test.textContent = "结束试音";
+    levels.hidden = false;
+    try {
+      await state.controller.previewDevices({ online, deviceId: select.value }, preview.signal, (values) => {
+        meters.forEach((meter, index) => { meter.value = Math.min(1, values[index] * 6); });
+      });
+    } catch (error) {
+      if (!preview.signal.aborted) showMessage(error.message, 5000, "error");
+    } finally {
+      preview = null;
+      select.disabled = refresh.disabled = false;
+      test.textContent = "试音";
+      levels.hidden = true;
+      meters.forEach((meter) => { meter.value = 0; });
+    }
+  };
   const render = () => renderChrome(state,
     (name) => state.root.querySelector(`[data-field="${name}"]`),
     (name) => state.root.querySelector(`[data-action="${name}"]`));
@@ -2966,14 +3193,14 @@ function openRecordingSettings(state) {
     render();
   };
   const refreshDevices = async () => {
-    select.disabled = refresh.disabled = true;
+    test.disabled = select.disabled = refresh.disabled = true;
     try {
       await loadDevices(state, select);
       if (!state.destroyed) render();
     } catch (error) {
       showMessage(`刷新麦克风失败：${error.message}`, 5000, "error");
     } finally {
-      select.disabled = refresh.disabled = false;
+      test.disabled = select.disabled = refresh.disabled = false;
     }
   };
   refresh.onclick = () => void refreshDevices();
@@ -3009,6 +3236,71 @@ function openMeetingHotwords(state) {
   container.querySelector(".meeting-hotword__add").focus();
 }
 
+function openCopyMeeting(state) {
+  const dialog = new Dialog({
+    title: "复制会议内容", width: "360px",
+    content: `<div class="b3-dialog__content meeting-confirm">
+      <label><input type="checkbox" value="summary" ${state.summaries.length ? "checked" : "disabled"}> 纪要</label>
+      <label><input type="checkbox" value="notes" checked> 笔记</label>
+      <label><input type="checkbox" value="transcript" ${visibleTranscript(state).length ? "" : "disabled"}> 转写</label>
+      <div class="meeting-confirm__actions"><button type="button" class="b3-button">复制</button></div>
+    </div>`,
+  });
+  const button = dialog.element.querySelector(".meeting-confirm button");
+  const selected = () => Array.from(dialog.element.querySelectorAll("input:checked"), (input) => input.value);
+  dialog.element.onchange = () => { button.disabled = !selected().length; };
+  button.onclick = async () => {
+    button.disabled = true;
+    const scope = selected();
+    try {
+      await Promise.all(state.tab.editors.map((editor) => editor.flushPendingTransactions()));
+      const meeting = await meetingStore.getMeeting(state.docId);
+      const parts = [];
+      if (scope.includes("summary")) {
+        for (const doc of await meetingStore.readSummaries(meeting)) {
+          const body = await meetingStore.readSummaryContent(doc.id);
+          if (body) parts.push("## 纪要\n\n" + body);
+        }
+      }
+      if (scope.includes("notes")) {
+        const body = await meetingStore.readBodyMarkdown(state.docId);
+        if (body) parts.push("## 笔记\n\n" + body);
+      }
+      if (scope.includes("transcript")) {
+        const { segments } = await meetingStore.readTranscript(meeting);
+        const { recordings } = await meetingStore.readRecordings(meeting);
+        const groups = transcriptRecordings(recordings, segments);
+        const body = groups.map((recording) => {
+          const text = formatTranscriptForCopy(segments.filter((item) => item.recordingId === recording.recordingId));
+          if (!text || groups.length === 1) return text;
+          return `### ${recording.orphaned ? "录音已移除" : recordingTitle(recording.index)}\n\n${text}`;
+        }).filter(Boolean).join("\n\n");
+        if (body) parts.push("## 转写\n\n" + body);
+      }
+      if (!parts.length) throw new Error("暂无可复制内容");
+      const date = formatDateTime(meeting.firstRecordedAt || meeting.startedAt);
+      await copyText([`# ${meeting.title}`, date, ...parts].filter(Boolean).join("\n\n"), "会议内容已复制");
+      dialog.destroy();
+    } catch (error) {
+      showMessage(error.message, 5000, "error");
+      button.disabled = false;
+    }
+  };
+}
+
+async function insertOutline(state, headings) {
+  try {
+    await state.protyle.flushPendingTransactions();
+    await api.appendMarkdown(state.docId, headings.join("\n\n"));
+    state.materialDirty = true;
+    setMeetingView(state, "notes");
+    state.protyle.reload(false);
+    showMessage("已在笔记末尾插入大纲", 2500);
+  } catch (error) {
+    showMessage(error.message, 5000, "error");
+  }
+}
+
 function openMoreMenu(state) {
   const button = state.root.querySelector('[data-action="more"]');
   const rect = button.getBoundingClientRect();
@@ -3018,6 +3310,12 @@ function openMoreMenu(state) {
     label: "在思源中编辑",
     click: () => openCurrentDoc(state),
   });
+  menu.addItem({ icon: "iconMeetingCopy", label: "复制会议内容", click: () => openCopyMeeting(state) });
+  const outlines = state.plugin.summaryTemplates.list().flatMap((template) => {
+    const headings = templateOutline(template.markdown);
+    return headings.length ? [{ label: escapeHtml(template.name), click: () => void insertOutline(state, headings) }] : [];
+  });
+  menu.addItem({ label: "插入笔记大纲", submenu: outlines, disabled: !state.protyle });
   menu.addSeparator();
   menu.addItem({
     icon: "iconMeetingMic",
@@ -3162,6 +3460,7 @@ function renderMeetingHotwords(state) {
       const saved = await meetingStore.saveHotwords(state.docId, next);
       Object.assign(state.meeting, saved);
       savedChanges = true;
+      renderSummary(state);
       state.hotwordsKey = "";
     } catch (failure) {
       error.textContent = failure.message;
@@ -3216,6 +3515,13 @@ function renderMeetingHotwords(state) {
     if (!added.length) { input.focus(); return; }
     void save((current) => ({ ...current, hotwords: parseHotwords([...current.hotwords, ...added]),
       excludedHotwords: current.excludedHotwords.filter((word) => !added.includes(word)) }));
+  };
+  state.addSelectedHotwords = (value) => {
+    if (state.root.clientWidth <= 560) openMeetingHotwords(state);
+    disclosure.open = true;
+    add.click();
+    input.value = value;
+    input.select();
   };
   input.onkeydown = (event) => {
     if (event.isComposing) return;
@@ -3601,7 +3907,7 @@ function mountAllMeetingsTab(plugin, tab) {
       <div class="meeting-header__spacer"></div>
       <label class="meeting-search">
         ${icon("iconMeetingSearch")}
-        <input class="meeting-search__input" type="search" placeholder="搜索会议标题" aria-label="搜索会议">
+        <input class="meeting-search__input" type="search" placeholder="搜索标题、笔记、纪要、转写" aria-label="搜索会议">
       </label>
       <button class="meeting-icon-btn" data-action="refresh" aria-label="刷新会议" title="刷新会议">${icon("iconMeetingRefresh")}</button>
       <button class="meeting-btn meeting-btn--primary" data-action="new">
@@ -3620,6 +3926,8 @@ function mountAllMeetingsTab(plugin, tab) {
   let requestId = 0;
   let destroyed = false;
   let liveKey = "";
+  const pageSize = 50;
+  let more = false;
 
   const render = () => {
     if (destroyed) return;
@@ -3636,7 +3944,7 @@ function mountAllMeetingsTab(plugin, tab) {
       id, title: item.meta?.title || "会议", startedAt: item.startedAt,
     });
     const items = [...recoveries, ...(meetings || []).filter((meeting) => !pending.has(meeting.id))];
-    const visible = items.filter((item) => !query || String(item.title).toLowerCase().includes(query));
+    const visible = items.filter((item) => !query || item.hit || String(item.title).toLowerCase().includes(query));
     list.replaceChildren();
     if (loadError) list.append(emptyState("iconMeetingWarning", "读取会议失败", loadError));
     if (!meetings && !loadError) {
@@ -3647,10 +3955,21 @@ function mountAllMeetingsTab(plugin, tab) {
     }
     if (!visible.length && (!meetings || loadError)) return;
     if (!visible.length) {
-      list.append(emptyState("iconMeetingCalendar", meetings.length ? "没有匹配的会议" : "还没有会议", meetings.length ? "换个关键词试试。" : "点击右上角「新建会议」开始。"));
+      list.append(h("div", "meeting-empty", "暂无数据"));
       return;
     }
+    const today = new Date();
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const monday = new Date(today);
+    monday.setDate(today.getDate() - (today.getDay() + 6) % 7);
+    let previous;
     for (const meeting of visible) {
+      const date = formatDate(meeting.firstRecordedAt || meeting.startedAt || meeting.created);
+      const bucket = pending.has(meeting.id) ? "待处理" : date === formatDate(today) ? "今天"
+        : date === formatDate(yesterday) ? "昨天" : date >= formatDate(monday) ? "本周" : "更早";
+      if (bucket !== previous) list.append(h("h3", "meeting-day", bucket));
+      previous = bucket;
       const row = h("button", "meeting-all-row");
       row.type = "button";
       const isLive =
@@ -3666,8 +3985,24 @@ function mountAllMeetingsTab(plugin, tab) {
               : formatDate(meeting.created),
         )}${meeting.segments ? ` · ${meeting.segments} 段录音` : ""}</span>
         <span class="meeting-all-row__state"${stateKind ? ` data-state="${stateKind}"` : ""}>${stateText}</span>`;
-      row.onclick = () => plugin.openMeetingTab(meeting.id, meeting.title);
+      const hit = meeting.hit;
+      if (hit && hit.view !== "title") {
+        const source = { notes: "笔记", summary: "纪要", transcript: "转写" }[hit.view];
+        const snippet = h("span", "meeting-excerpt", source + " · ");
+        const i = hit.excerpt.toLowerCase().indexOf(query);
+        if (i >= 0) snippet.append(hit.excerpt.slice(0, i), h("mark", "", hit.excerpt.slice(i, i + query.length)), hit.excerpt.slice(i + query.length));
+        else snippet.append(hit.excerpt);
+        row.append(snippet);
+      }
+      row.onclick = () => plugin.openMeetingTab(meeting.id, meeting.title, hit && hit.view !== "title"
+        ? { view: hit.view, blockId: hit.blockId, query: hit.query } : undefined);
       list.append(row);
+    }
+    if (more) {
+      const next = h("button", "meeting-btn", "加载更多");
+      next.disabled = refreshButton.disabled;
+      next.onclick = () => void refresh(true);
+      list.append(next);
     }
   };
 
@@ -3678,12 +4013,21 @@ function mountAllMeetingsTab(plugin, tab) {
       showMessage(error.message, 6000, "error");
     }
   };
-  search.addEventListener("input", render);
+  const changeSearch = () => {
+    requestId++;
+    list.parentElement.scrollTop = 0;
+    meetings = null;
+    more = false;
+    loadError = "";
+    render();
+    sync();
+  };
+  search.addEventListener("input", changeSearch);
   search.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && search.value) {
       event.preventDefault();
       search.value = "";
-      render();
+      changeSearch();
     }
   });
   root.addEventListener("keydown", (event) => {
@@ -3694,15 +4038,18 @@ function mountAllMeetingsTab(plugin, tab) {
       search.select();
     }
   });
-  const refresh = async () => {
+  const refresh = async (append = false) => {
     const id = ++requestId;
     loadError = "";
     refreshButton.disabled = true;
     list.setAttribute("aria-busy", "true");
     render();
     try {
-      const items = await meetingStore.listMeetings(500);
-      if (id === requestId && !destroyed) meetings = items;
+      const items = await meetingStore.listMeetings(pageSize + 1, search.value.trim(), append ? meetings.length : 0);
+      if (id === requestId && !destroyed) {
+        more = items.length > pageSize;
+        meetings = [...(append ? meetings : []), ...items.slice(0, pageSize)];
+      }
     } catch (error) {
       if (id === requestId && !destroyed) loadError = error.message;
     } finally {
@@ -3713,8 +4060,8 @@ function mountAllMeetingsTab(plugin, tab) {
       }
     }
   };
-  refreshButton.onclick = refresh;
-  const sync = debounce(refresh, 350);
+  refreshButton.onclick = () => void refresh();
+  const sync = debounce(() => void refresh(), 250);
   const onWs = (event) => {
     const payload = event.detail || event;
     if (["createDoc", "removeDoc", "rename", "moveDoc", "syncMergeResult"].includes(payload.cmd)) sync();
