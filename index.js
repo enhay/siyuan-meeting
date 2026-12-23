@@ -3153,7 +3153,7 @@ module.exports = class MeetingPlugin extends Plugin {
     this.registerCommands();
     this.registerTranscriptClicks();
     this.registerNativeMeetingEntry();
-    if (process.platform === "darwin") {
+    if (process.platform === "darwin" || process.platform === "win32") {
       this.closeUM10S = require("./um10s").listenUM10S(this, (message) => showMessage(message, 6000, "error"));
     }
     this.recentMeetings = [];
@@ -10538,7 +10538,7 @@ const { createInterface } = require("node:readline");
 
 function um10sDeviceId(devices) {
   const matches = devices.filter(({ deviceId, label }) =>
-    deviceId && deviceId !== "default" && deviceId !== "communications" && /^UM10S\b/i.test(label.trim()));
+    deviceId && deviceId !== "default" && deviceId !== "communications" && /\bUM10S\b/i.test(label));
   if (matches.length > 1) throw new Error("检测到多支 UM10S，请只连接一支");
   if (!matches.length) {
     if (devices.some((device) => !device.label)) throw new Error("未获取到麦克风名称，请刷新录音设备");
@@ -10548,9 +10548,10 @@ function um10sDeviceId(devices) {
 }
 
 function listenUM10S(plugin, onError) {
-  const binary = path.join(window.siyuan.config.system.dataDir, "plugins", plugin.name, "capture", "um10s");
+  const executable = process.platform === "win32" ? "um10s.exe" : "um10s";
+  const binary = path.join(window.siyuan.config.system.dataDir, "plugins", plugin.name, "capture", executable);
   if (!fs.existsSync(binary)) return;
-  const child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(binary, [], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
   const lines = createInterface({ input: child.stdout });
   const controller = plugin.controller;
   let waiting = false;

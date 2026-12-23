@@ -22,3 +22,5 @@ node --run test
 运行 `npm run package` 将当前 Git 提交的插件文件打包到 `docs/reports/package.zip`。先构建并提交入口文件。通用包不含本机生成的 UM10S 原生程序，Windows 和 macOS 均可手动选择系统识别到的麦克风。
 
 macOS 自用按键联动需要 Xcode Command Line Tools。运行 `node tools/build.cjs --um10s`，将生成的 `capture/um10s` 放到已安装插件的同一相对路径，保留执行权限并重新启用插件。
+
+Windows 11 自用版在提交后运行 `npm run package:windows`，需要 Go 1.26。可在 macOS 交叉编译。将 `docs/reports/siyuan-meeting-Windows-UM10S.zip` 解压至插件目录，启用插件即启动 `capture/um10s.exe`。切回通用版时先停用插件并移走原生组件，直接覆盖解压会留下该文件。

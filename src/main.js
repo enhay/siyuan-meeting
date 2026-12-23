@@ -36,7 +36,7 @@ module.exports = class MeetingPlugin extends Plugin {
     this.registerCommands();
     this.registerTranscriptClicks();
     this.registerNativeMeetingEntry();
-    if (process.platform === "darwin") {
+    if (process.platform === "darwin" || process.platform === "win32") {
       this.closeUM10S = require("./um10s").listenUM10S(this, (message) => showMessage(message, 6000, "error"));
     }
     this.recentMeetings = [];
