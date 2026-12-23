@@ -20,6 +20,7 @@ let processor = null;
 let streams = [];
 let sources = [];
 let online = false;
+let pausedByUM10S = false;
 let busy = false;
 let nextWallStart = 0;
 let flushResolve = null;
@@ -406,7 +407,7 @@ function act(action, nextOptions) {
   if (busy) {
     // A stop clicked while the microphone is still opening must run after the
     // start settles, not be dropped and leave the UI stuck in "saving".
-    pendingAction = { action, options: nextOptions };
+    if (pendingAction?.action !== "stop") pendingAction = { action, options: nextOptions };
     return operation;
   }
   operation = perform(action, nextOptions);
@@ -423,6 +424,7 @@ async function perform(action, nextOptions) {
       }
       options = { ...nextOptions, meta: { ...(nextOptions?.meta || {}) } };
       online = Boolean(options.online);
+      pausedByUM10S = false;
       realtime?.abort();
       realtime = null;
       store = null;
@@ -439,6 +441,7 @@ async function perform(action, nextOptions) {
       sendState();
     } else if (action === "pause") {
       if (!["recording", "preparing"].includes(phase) || !store) return;
+      pausedByUM10S = nextOptions === "um10s";
       const pauseStartedAt = new Date().toISOString();
       phase = "paused";
       lastLevels = [0, 0];
@@ -451,6 +454,8 @@ async function perform(action, nextOptions) {
       sendState();
     } else if (action === "resume") {
       if (phase !== "paused" || !store) return;
+      if (nextOptions === "um10s" && !pausedByUM10S) return;
+      pausedByUM10S = false;
       phase = "preparing";
       errorMessage = "";
       noticeMessage = "";
@@ -529,6 +534,10 @@ async function perform(action, nextOptions) {
 }
 
 window.meetingStart = (nextOptions) => act("start", nextOptions);
+window.meetingUM10SMute = (muted) => {
+  if (online) return;
+  return act(muted ? "pause" : "resume", "um10s");
+};
 window.meetingPause = () => act("pause");
 window.meetingResume = () => act("resume");
 window.meetingStop = () => act("stop");

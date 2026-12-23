@@ -41,6 +41,11 @@ function listenUM10S(plugin, onError) {
     if (line === "error" || line === "disconnected") {
       if (waiting || line === "error") onError("请检查 UM10S 连接");
       waiting = false;
+    } else if (line === "mute" || line === "unmute") {
+      if (controller.isActive()) {
+        void controller.execCapture(`window.meetingUM10SMute(${line === "mute"})`)
+          .catch((error) => onError(error.message));
+      }
     } else if (line === "double" && !waiting) {
       const { phase } = controller.state;
       if (phase === "recording" || phase === "paused") {

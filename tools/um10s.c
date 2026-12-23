@@ -31,7 +31,7 @@ static void cancelClick(void) {
 
 static void singleClick(CFRunLoopTimerRef timer, void *context) {
     cancelClick();
-    output(true, !muted);
+    if (output(true, !muted)) puts(muted ? "mute" : "unmute");
 }
 
 static void report(void *context, IOReturn result, void *sender, IOHIDReportType type,

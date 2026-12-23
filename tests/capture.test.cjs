@@ -162,3 +162,43 @@ test("capture permission checks synchronously grant media only to the capture ma
     assert.equal(granted, expected);
   }
 });
+
+test("UM10S unmute resumes only a hardware pause in the same offline recording", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-um10s-"));
+  const capture = captureHarness(root, false);
+  try {
+    await capture.start();
+    capture.chunk();
+    await capture.window.meetingUM10SMute(true);
+    assert.equal(capture.meta().phase, "paused");
+    await capture.window.meetingUM10SMute(false);
+    capture.chunk();
+    assert.equal(capture.meta().phase, "recording");
+    await capture.window.meetingUM10SMute(true);
+    await capture.window.meetingResume();
+    capture.chunk();
+    await capture.window.meetingPause();
+    await capture.window.meetingUM10SMute(true);
+    await capture.window.meetingUM10SMute(false);
+    assert.equal(capture.state().phase, "paused");
+  } finally {
+    await capture.window.meetingStop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("UM10S mute keeps recording the system channel in online meetings", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-um10s-online-"));
+  const capture = captureHarness(root, true);
+  try {
+    await capture.start();
+    capture.chunk();
+    await capture.window.meetingUM10SMute(true);
+    capture.chunk(0, 0.25);
+    await capture.window.meetingStop();
+    const audio = fs.readFileSync(path.join(root, "recording", "audio.wav"));
+    assert.equal(audio.readInt16LE(44 + 16000 * 4 + 2), 8192);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
