@@ -10532,6 +10532,7 @@ module.exports = {
 "use strict";
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 
@@ -10548,6 +10549,7 @@ function um10sDeviceId(devices) {
 
 function listenUM10S(plugin, onError) {
   const binary = path.join(window.siyuan.config.system.dataDir, "plugins", plugin.name, "capture", "um10s");
+  if (!fs.existsSync(binary)) return;
   const child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] });
   const lines = createInterface({ input: child.stdout });
   const controller = plugin.controller;

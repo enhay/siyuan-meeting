@@ -119,7 +119,7 @@ ${symbols.join("\n")}
 fs.writeFileSync(floatPath, floatingPage);
 process.stdout.write(`bundled ${files.length} modules into index.js and generated index.css\n`);
 
-if (process.platform === "darwin") {
+if (process.platform === "darwin" && process.argv.includes("--um10s")) {
   const { execFileSync } = require("node:child_process");
   execFileSync("xcrun", ["clang", "-arch", "arm64", "-arch", "x86_64", "-Wall", "-O2",
     "tools/um10s.c", "-framework", "IOKit", "-framework", "CoreFoundation", "-o", "capture/um10s"],

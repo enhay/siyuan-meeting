@@ -19,4 +19,6 @@ node --run test
 
 根目录 `index.js` 和 `index.css` 分别由 `src/main.js` + `src/*.js` 和 `src/styles.css` 生成，都是思源插件的入口文件；不要直接编辑它们。
 
-macOS 构建需要 Xcode Command Line Tools。运行 `node tools/build.cjs` 会生成通用可执行文件 `capture/um10s`，制作包含 macOS 支持的安装包时需保留该文件及执行权限。
+运行 `npm run package` 将当前 Git 提交的插件文件打包到 `docs/reports/package.zip`。先构建并提交入口文件。通用包不含本机生成的 UM10S 原生程序，Windows 和 macOS 均可手动选择系统识别到的麦克风。
+
+macOS 自用按键联动需要 Xcode Command Line Tools。运行 `node tools/build.cjs --um10s`，将生成的 `capture/um10s` 放到已安装插件的同一相对路径，保留执行权限并重新启用插件。
