@@ -6,7 +6,7 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const cloud = require("./cloud");
 const { EventEmitter } = require("node:events");
-const api = require("./siyuan-api");
+const { pipeline } = require("node:stream/promises");
 const meetingStore = require("./meeting-store");
 const tencent = require("./tencent");
 const { effectiveHotwords, validateHotwords } = require("./hotwords");
@@ -14,6 +14,30 @@ const { wavParts } = require("./wav");
 const { mergeGaps } = require("../capture/realtime.cjs");
 
 const MAX_FILE_BYTES = 1000000000;
+const IMPORT_LIMIT = "这份导入录音超过腾讯云 1 GB 文件大小或 5 小时时长限制，请分割后导入；原附件已保留";
+
+// Read through the same authenticated kernel route as the player. Only job-local
+// copies are opened by the WAV splitter and the COS uploader.
+async function copyRecording(assetPath, target, signal, maxBytes = Infinity) {
+  const response = await fetch(`/${assetPath}`, { signal, redirect: "error" });
+  if (!response.ok || !response.body || /^(application\/json|text\/)/i.test(response.headers.get("content-type") || "")) {
+    throw cloud.failure("无法读取录音附件，请检查同步状态后重试");
+  }
+  if (Number(response.headers.get("content-length")) > maxBytes) {
+    await response.body.cancel();
+    throw cloud.failure(IMPORT_LIMIT);
+  }
+  async function* audio() {
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > maxBytes) throw cloud.failure(IMPORT_LIMIT);
+      yield chunk;
+    }
+    if (!size) throw cloud.failure("录音附件为空，请检查同步状态后重试");
+  }
+  await pipeline(audio(), fs.createWriteStream(target, { mode: 0o600 }), { signal });
+}
 
 // Completed results can still be saved locally. Never send another provider's tasks to Tencent.
 function isRetired(job) {
@@ -244,8 +268,6 @@ class TranscriptionManager {
         if (!this.isFileConfigured()) throw cloud.failure("请先在插件设置中配置转写服务和腾讯云 COS");
         const currentMeeting = await meetingStore.getMeeting(meeting.id);
         const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting));
-        const absolute = await api.resolveAssetPath(recording.assetPath);
-        if (!absolute) throw cloud.failure("录音尚未同步到本机，请同步后重试");
         const ranges = gapsOnly ? mergeGaps((recording.gaps || []).map((gap) => ({ ...gap, channel: 0 }))) : [{}];
         if (!ranges.length) {
           outcome = { status: recording.transcriptionStatus || "done", error: "", progress: null };
@@ -262,27 +284,29 @@ class TranscriptionManager {
         if (recording.source === "import") {
           const format = recording.format;
           if (!["wav", "mp3", "m4a"].includes(format) ||
-              path.extname(absolute).toLowerCase() !== `.${format}`) throw cloud.failure("导入录音的格式信息无效，请重新导入原文件");
+              path.extname(recording.assetPath.split("?")[0]).toLowerCase() !== `.${format}`) throw cloud.failure("导入录音的格式信息无效，请重新导入原文件");
           if (gapsOnly) throw cloud.failure("导入的录音请使用整段转写");
-          const stat = await fs.promises.stat(absolute);
-          if (!stat.isFile() || !stat.size || !Number.isFinite(recording.seconds) || recording.seconds <= 0) {
+          if (!Number.isFinite(recording.seconds) || recording.seconds <= 0) {
             throw cloud.failure("导入录音不完整，请检查附件后重新导入");
           }
-          if (stat.size > MAX_FILE_BYTES || recording.seconds >= 5 * 3600) {
-            throw cloud.failure("这份导入录音超过腾讯云 1 GB 文件大小或 5 小时时长限制，请分割后导入；原附件已保留");
-          }
+          if (recording.seconds >= 5 * 3600) throw cloud.failure(IMPORT_LIMIT);
           const name = `original.${format}`;
-          await fs.promises.copyFile(absolute, path.join(dir, name));
-          signal.throwIfAborted();
+          await copyRecording(recording.assetPath, path.join(dir, name), signal, MAX_FILE_BYTES);
           job.parts.push({ name, format, original: true, startMs: 0, endMs: recording.seconds * 1000,
             key: `siyuan-meeting/${job.id}/0.${format}`, stage: "prepared" });
         } else {
-          for (const [index, range] of ranges.entries()) {
-            for await (const part of wavParts(absolute, { ...range, signal, directory: dir, prefix: `range-${index}`,
-              maxBytes: MAX_FILE_BYTES })) {
-              job.parts.push({ name: path.basename(part.file), startMs: part.startMs, endMs: part.endMs,
-                key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared" });
+          const source = path.join(dir, "source.wav");
+          try {
+            await copyRecording(recording.assetPath, source, signal);
+            for (const [index, range] of ranges.entries()) {
+              for await (const part of wavParts(source, { ...range, signal, directory: dir, prefix: `range-${index}`,
+                maxBytes: MAX_FILE_BYTES })) {
+                job.parts.push({ name: path.basename(part.file), startMs: part.startMs, endMs: part.endMs,
+                  key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared" });
+              }
             }
+          } finally {
+            await fs.promises.rm(source, { force: true });
           }
         }
         job.phase = "ready";
@@ -389,7 +413,11 @@ class TranscriptionManager {
       outcome = { status: "done", error: "", progress: { ...progress, phase: "done" } };
     } catch (error) {
       this.plugin.controller.recordTranscriptionFailure({ meetingId: meeting.id, recordingId: recording.recordingId, phase: progress.phase, error });
-      const message = signal.aborted ? "本机处理已停止；重开会议后可继续查询原任务"
+      // Preparation has no remote objects. Drop partial files so a missing asset can be retried.
+      const preparing = job?.phase === "preparing" && !job.failed;
+      if (preparing) await this.cleanup(job);
+      const message = preparing ? error.userMessage || "录音准备失败，请检查附件和本机可用空间后重试"
+        : signal.aborted ? "本机处理已停止；重开会议后可继续查询原任务"
         : error.code === "TRANSCRIPT_CHANGED" ? "识别期间文字被修改，已保留修改；请先处理原任务"
           : error.userMessage || "转写未完成，录音和已有文字已保留；可继续原任务";
       outcome = { status: job?.saved ? "done" : "incomplete", error: message,

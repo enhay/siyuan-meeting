@@ -73,7 +73,6 @@ test("transcription acknowledges before IO, reports real work, and releases the 
   const fs = require("node:fs");
   const os = require("node:os");
   const path = require("node:path");
-  const api = require("../src/siyuan-api");
   const tencent = require("../src/tencent");
   const { wavHeader } = require("../src/wav");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-progress-"));
@@ -98,7 +97,7 @@ test("transcription acknowledges before IO, reports real work, and releases the 
   const events = [], persisted = {};
   t.mock.method(store, "getMeeting", async () => meeting);
   manager.subscribe((event) => events.push({ ...event, running: manager.isRunning(recording.recordingId) }));
-  t.mock.method(api, "resolveAssetPath", () => asset.promise);
+  t.mock.method(globalThis, "fetch", async () => new Response(fs.readFileSync(await asset.promise)));
   t.mock.method(store, "transcriptFingerprint", async () => "original");
   t.mock.method(store, "updateRecordingTranscription", async (_meeting, _id, patch) => Object.assign(persisted, patch));
   t.mock.method(store, "writeTranscript", async () => { writing.resolve(); await saving.promise; });
@@ -137,7 +136,6 @@ test("transcription acknowledges before IO, reports real work, and releases the 
 
 test("restart queries the submitted task and retries COS cleanup without resubmitting or rewriting saved text", async (t) => {
   const cloud = require("../src/cloud");
-  const api = require("../src/siyuan-api");
   const tencent = require("../src/tencent");
   const { wavHeader } = require("../src/wav");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-cloud-resume-"));
@@ -151,7 +149,7 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
   const calls = [], persisted = {};
   let currentWords = ["星河"];
   t.mock.method(store, "getMeeting", async () => ({ ...meeting, hotwords: currentWords }));
-  t.mock.method(api, "resolveAssetPath", async () => file);
+  t.mock.method(globalThis, "fetch", async () => new Response(fs.readFileSync(file)));
   t.mock.method(store, "transcriptFingerprint", async () => "old");
   t.mock.method(store, "updateRecordingTranscription", async (_m, _r, patch) => Object.assign(persisted, patch));
   t.mock.method(cloud, "upload", async (_c, _key, audio) => {
@@ -191,7 +189,6 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
 
 test("a lost submit response stays uncertain and reopening never resubmits audio", async (t) => {
   const cloud = require("../src/cloud");
-  const api = require("../src/siyuan-api");
   const tencent = require("../src/tencent");
   const { wavHeader } = require("../src/wav");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-unknown-submit-"));
@@ -202,7 +199,7 @@ test("a lost submit response stays uncertain and reopening never resubmits audio
   manager.isFileConfigured = () => true;
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
   t.mock.method(store, "getMeeting", async () => meeting);
-  t.mock.method(api, "resolveAssetPath", async () => file);
+  t.mock.method(globalThis, "fetch", async () => new Response(fs.readFileSync(file)));
   t.mock.method(store, "transcriptFingerprint", async () => "old");
   t.mock.method(store, "updateRecordingTranscription", async () => {});
   t.mock.method(cloud, "upload", async () => {});
@@ -233,7 +230,6 @@ test("restart leaves an unfinished retired task available for explicit discard w
 
 test("saved recognition results survive a document outage without a second recognition request", async (t) => {
   const cloud = require("../src/cloud");
-  const api = require("../src/siyuan-api");
   const tencent = require("../src/tencent");
   const { wavHeader } = require("../src/wav");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-save-retry-"));
@@ -244,7 +240,7 @@ test("saved recognition results survive a document outage without a second recog
   manager.isFileConfigured = () => true;
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
   t.mock.method(store, "getMeeting", async () => meeting);
-  t.mock.method(api, "resolveAssetPath", async () => file);
+  t.mock.method(globalThis, "fetch", async () => new Response(fs.readFileSync(file)));
   t.mock.method(store, "transcriptFingerprint", async () => "old");
   t.mock.method(store, "updateRecordingTranscription", async () => {});
   t.mock.method(cloud, "upload", async () => {});
@@ -283,7 +279,6 @@ test("realtime AppId is discovered once per credential and refreshed after chang
 
 // Later WAV preparation changes must not relabel or decode imported Apple audio.
 test("imported M4A submits its original bytes and format, then resumes the saved task without resubmitting", async (t) => {
-  const api = require("../src/siyuan-api");
   const cloud = require("../src/cloud");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-m4a-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -297,7 +292,10 @@ test("imported M4A submits its original bytes and format, then resumes the saved
   t.mock.method(manager, "isFileConfigured", () => true);
   t.mock.method(manager, "cosConfig", () => ({ bucket: "test-123", region: "ap-shanghai" }));
   t.mock.method(manager, "config", () => ({ secretId: "AKIDSYNTHETIC", secretKey: "synthetic-key" }));
-  t.mock.method(api, "resolveAssetPath", async () => source);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, "/assets/语音备忘录.m4a");
+    return new Response(fs.readFileSync(source));
+  });
   t.mock.method(store, "getMeeting", async () => meeting);
   t.mock.method(store, "transcriptFingerprint", async () => "same");
   t.mock.method(store, "updateRecordingTranscription", async () => {});
