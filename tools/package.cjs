@@ -18,4 +18,4 @@ if (windows) {
   args.push("--prefix=capture/", "--add-file=.scratch/um10s.exe", "--add-file=tools/um10s-windows/Go-LICENSE.txt", "--prefix=");
 }
 execFileSync("git", [...args, "HEAD", "index.js", "index.css", "plugin.json", "README.md",
-  "docs/reports/使用说明.md", "capture", "float", "i18n"], { cwd: root, stdio: "inherit" });
+  "LICENSE", "icon.png", "preview.png", "capture", "float", "i18n"], { cwd: root, stdio: "inherit" });

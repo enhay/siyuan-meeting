@@ -1,0 +1,35 @@
+name: 思源集市安装包
+on:
+  workflow_dispatch:
+  push:
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: 校验版本与入口
+        run: |
+          version=$(node -p "require('./plugin.json').version")
+          test "$version" = "$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$version" = "$GITHUB_REF_NAME"; fi
+          npm run build
+          git diff --exit-code -- index.js index.css float/index.html
+      - run: npm run check
+      - run: npm test
+      - run: npm run package
+      - uses: actions/upload-artifact@v7
+        with:
+          path: docs/reports/package.zip
+          archive: false
+          if-no-files-found: error
