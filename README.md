@@ -39,6 +39,8 @@
 
 ## 开发与打包
 
+[发布 Runbook](https://github.com/enhay/siyuan-meeting/blob/main/docs/reports/思源会议发布Runbook.md) 包含集市投稿、升级、回退和 UM10S 自用安装步骤。
+
 - 交互与视觉设计：[docs/design.md](https://github.com/enhay/siyuan-meeting/blob/main/docs/design.md)
 - 实施计划：[docs/plans/2026-10-26-思源会议录音插件.md](https://github.com/enhay/siyuan-meeting/blob/main/docs/plans/2026-10-26-思源会议录音插件.md)
 - Delivery 1 采集验证记录：[docs/reports/windows-probe.md](https://github.com/enhay/siyuan-meeting/blob/main/docs/reports/windows-probe.md)
