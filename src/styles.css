@@ -710,7 +710,15 @@
   padding: 4px 24px 32px;
   box-sizing: border-box;
 }
-.meeting-view--transcript { position: relative; display: flex; flex-direction: column; padding-bottom: 0; }
+.meeting-view--transcript {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  /* Extend the scrollport above the waveform without moving the player. */
+  margin-top: -20px;
+  padding-top: 24px;
+  padding-bottom: 0;
+}
 .meeting-view--transcript > * { width: 100%; box-sizing: border-box; }
 .meeting-audio-section { flex: none; }
 .meeting-player-section { flex: 0 0 auto; padding-bottom: 8px; }
