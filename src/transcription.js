@@ -370,15 +370,7 @@ class TranscriptionManager {
         }
         publish("recognizing", { completedParts: job.parts.filter((part) => part.stage === "done").length });
       }
-      const results = job.parts.flatMap((part, index) => {
-        const hasSpeakers = part.segments.some((segment) => segment.speakerLabel && segment.speakerLabel !== "说话人");
-        const needsResetNotice = part.segments.length > 0 && hasSpeakers && (index > 0 || (job.gapsOnly && part.startMs > 0));
-        return [
-          ...(needsResetNotice ? [{ startMs: part.startMs, endMs: part.startMs, channel: 0, speaker: 0,
-            speakerLabel: "说明", notice: true, text: "从这里开始单独转写，说话人编号重新开始。" }] : []),
-          ...part.segments,
-        ];
-      });
+      const results = job.parts.flatMap((part) => part.segments);
       publish("saving");
       job.phase = "saving";
       this.saveJob(job);

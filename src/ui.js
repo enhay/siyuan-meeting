@@ -763,7 +763,7 @@ function mountMeetingTab(plugin, tab) {
   action("copy-transcript").onclick = () => void copyTranscriptText(state);
   action("edit-transcript").onclick = () => void toggleTranscriptEditor(state);
   reader.addEventListener("contextmenu", (event) => {
-    if (!state.transcript.length || state.transcriptEditing) return;
+    if (!visibleTranscript(state).length || state.transcriptEditing) return;
     event.preventDefault();
     openTranscriptMenu(state, event, reader);
   });
@@ -776,7 +776,7 @@ function mountMeetingTab(plugin, tab) {
       field("transcript-search").select();
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" &&
         !event.target.closest('input, select, textarea, [contenteditable="true"]') &&
-        state.transcript.length) {
+        visibleTranscript(state).length) {
       const section = root.querySelector('[data-section="transcript"]');
       const selection = window.getSelection?.();
       if (section && selection) {
@@ -1521,7 +1521,7 @@ function updateSegmentTask(state, recording, card, actionsHost = card) {
   if (!button) return;
   const taskPending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
   const running = task.running;
-  const hasText = state.transcript.some((item) => item.recordingId === recording.recordingId);
+  const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
   button.textContent = running ? `${statusLabel("processing", task.phase)}…`
     : hasText || status === "done" ? "重新识别整段" : "识别整段";
   button.disabled = running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed);
@@ -1986,15 +1986,20 @@ function renderViewStatus(state) {
   button.setAttribute("aria-label", button.title);
 }
 
+function visibleTranscript(state) {
+  return state.transcript.filter((segment) => !segment.notice);
+}
+
 function renderTranscriptTools(state) {
   const editing = state.transcriptEditing;
   const live = isLiveTranscript(state);
+  const visible = visibleTranscript(state);
   const find = (name) => state.root.querySelector(`[data-action="${name}"]`);
   state.root.querySelector('[data-field="transcript-reader"]').hidden = editing;
   state.root.querySelector('[data-field="transcript-editor"]').hidden = !editing;
   state.root.querySelector('[data-section="player"]').hidden = editing || live;
   const searchField = state.root.querySelector('[data-field="transcript-search"]');
-  const noSearch = editing || !state.transcript.length;
+  const noSearch = editing || !visible.length;
   const search = Boolean(state.transcriptQuery.trim());
   searchField.disabled = noSearch;
   searchField.parentElement.hidden = noSearch;
@@ -2004,8 +2009,8 @@ function renderTranscriptTools(state) {
   find("next-match").hidden = noSearch || !search;
   state.root.querySelector('[data-field="search-count"]').hidden = noSearch || !search;
   const countEl = state.root.querySelector('[data-field="transcript-count"]');
-  countEl.hidden = !state.transcript.length;
-  rootSetText(countEl, String(state.transcript.length));
+  countEl.hidden = !visible.length;
+  rootSetText(countEl, String(visible.length));
   const edit = find("edit-transcript");
   edit.hidden = !editing && !state.transcript.length;
   edit.textContent = editing ? "完成编辑" : "编辑转写";
@@ -2140,8 +2145,9 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
   if (!section) return;
   const reader = state.root.querySelector('[data-field="transcript-reader"]');
   const scrollTop = reader.scrollTop;
+  const visible = visibleTranscript(state);
   const previousMatch = state.transcriptMatches[state.activeMatch];
-  state.transcriptMatches = findTranscriptMatches(state.transcript, state.transcriptQuery);
+  state.transcriptMatches = findTranscriptMatches(visible, state.transcriptQuery);
   const matchesByBlock = new Map();
   state.transcriptMatches.forEach((match, index) => {
     if (!matchesByBlock.has(match.blockId)) matchesByBlock.set(match.blockId, []);
@@ -2191,7 +2197,7 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
   const listeningLine = () => h("p", "meeting-transcript-listening meeting-pulse", "正在聆听…");
 
   const processing = renderTaskFeedback(state, feedbackArea);
-  if (!state.transcript.length) {
+  if (!visible.length) {
     if (listening) section.append(listeningLine());
     if (!live) section.append(
       emptyState(
@@ -2207,11 +2213,11 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
   }
 
   const groups = new Map();
-  for (const segment of state.transcript) {
+  for (const segment of visible) {
     if (!groups.has(segment.recordingId)) groups.set(segment.recordingId, []);
     groups.get(segment.recordingId).push(segment);
   }
-  for (const recording of transcriptRecordings(state.recordings, state.transcript)) {
+  for (const recording of transcriptRecordings(state.recordings, visible)) {
     const segments = groups.get(recording.recordingId);
     if (!segments?.length) continue;
     const group = h("div", "meeting-transcript-group");
@@ -2221,7 +2227,6 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     for (const segment of segments) {
       const row = h("div", "meeting-transcript-row");
       row.dataset.blockId = segment.blockId;
-      if (segment.notice) row.dataset.notice = "true";
       state.transcriptRows.push({ segment, node: row });
       const seek = h(
         "button",
@@ -2614,7 +2619,7 @@ function appendSummaryScope(state, container) {
 function incompleteSummaryRecordings(state) {
   if (state.summaryOnlyNotes) return [];
   const selected = state.summarySelectedIds ? new Set(state.summarySelectedIds) : null;
-  const recordedText = new Set(state.transcript.map((segment) => segment.recordingId));
+  const recordedText = new Set(visibleTranscript(state).map((segment) => segment.recordingId));
   const items = state.recordings
     .filter((recording) => !selected || selected.has(recording.recordingId))
     .filter((recording) => recording.transcriptionStatus !== "done" || recording.gaps?.length)
@@ -2894,7 +2899,7 @@ function throttledStreamRender(state) {
 
 function summarySourceText(state) {
   if (state.summaryOnlyNotes) return "仅根据笔记生成";
-  const withTranscript = new Set(state.transcript.map((segment) => segment.recordingId));
+  const withTranscript = new Set(visibleTranscript(state).map((segment) => segment.recordingId));
   const selected = state.summarySelectedIds
     ? new Set(state.summarySelectedIds)
     : null;

@@ -975,20 +975,6 @@ button.meeting-segment__select:hover { background: var(--meeting-hover); }
   user-select: text;
   cursor: text;
 }
-.meeting-transcript-row[data-notice="true"] {
-  padding-top: 4px;
-  padding-bottom: 4px;
-  opacity: 0.85;
-}
-.meeting-transcript-row[data-notice="true"] .meeting-transcript-speaker {
-  color: var(--meeting-muted);
-  font-weight: 500;
-}
-.meeting-transcript-row[data-notice="true"] .meeting-transcript-text {
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--meeting-muted);
-}
 
 /* ---- summary ------------------------------------------------------------ */
 .meeting-view--summary { display: flex; flex-direction: column; padding: 0; }

@@ -146,7 +146,6 @@ class RealtimeChannel {
     this.lastIndex = -1;
     this.retryAt = 0;
     this.nextSendAt = 0;
-    this.sessions = 0;
     this.timer = setInterval(() => this.tick(), 20);
   }
 
@@ -184,7 +183,6 @@ class RealtimeChannel {
       this.ready = false;
       this.base = null;
       this.lastIndex = -1;
-      this.sessionSpoke = false;
       socket.onopen = () => {
         if (this.socket !== socket) return;
         try { this.owner.protocol.open(socket, this); } catch {
@@ -206,7 +204,6 @@ class RealtimeChannel {
             }
             if (item.ack && !this.ready) {
               this.ready = true;
-              this.sessions++;
               this.owner.diagnostic({ event: "connected" });
               if (this.owner.connections.every((connection) => connection === this || connection.ready)) {
                 this.owner.error = "";
@@ -226,13 +223,6 @@ class RealtimeChannel {
               }
               this.confirmedEnd = Math.max(this.confirmedEnd, Math.min(this.sentEnd, this.base + end));
               if (text) {
-                // Speaker numbers only hold within one service session.
-                if (speaker !== null && !this.sessionSpoke && this.sessions > 1 && this.spoke) {
-                  this.owner.sentences.push({ startMs: this.base + start, endMs: this.base + start, speaker: 0,
-                    channel: this.channel, speakerLabel: "说明", notice: true,
-                    text: "实时转写在这里重新连接，说话人编号重新开始。" });
-                }
-                this.sessionSpoke = this.spoke = true;
                 this.owner.sentences.push({
                   startMs: this.base + start,
                   endMs: Math.min(this.sentEnd, this.base + end),

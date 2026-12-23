@@ -272,6 +272,7 @@ test("timer jitter does not drift into buffer-overflow reconnect loops, and post
     await runUntil(310000);
     assert.equal(diagnostics.filter((item) => item.event === "buffer-overflow").length, 0);
     assert.equal(diagnostics.filter((item) => item.event === "connected").length, 2);
+    assert.equal(reports.flatMap((report) => report.segments).filter((segment) => segment.notice).length, 0);
   } finally {
     realtime?.abort();
     Date.now = originals.now;
