@@ -1,7 +1,5 @@
 "use strict";
 
-const zlib = require("node:zlib");
-
 // The service accepts audio at its original rate. Keep at most one allowed
 // packet-gap worth of unsent audio; longer outages are repaired from the WAV.
 const PACKET_MS = 200;
@@ -19,103 +17,7 @@ const TENCENT_ACCOUNT_ERRORS = {
   4004: "腾讯云实时转写额度已用完，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
   4005: "腾讯云账户已欠费，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
 };
-const LARGE_ENGINE_HINT = "腾讯云大模型实时识别未开通或额度不足，实时转写没有进行；录音仍在保存，可在插件设置中改用通用引擎。";
-const DOUBAO_ACCOUNT_ERRORS = {
-  45000010: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。",
-  45000030: "豆包流式语音识别 2.0 尚未开通按小时计费，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
-  45000292: "豆包实时转写额度不足，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
-};
 const TEMPORARY_ERROR = "实时转写暂时不可用，录音仍在保存；结束后可以补齐转写。";
-
-// Each service turns its wire format into the same events: `ack` (the session
-// accepts audio), `partial`/`final` sentences relative to the session start,
-// `done` after the end of audio, or `error` with `account` set when
-// reconnecting cannot help.
-const PROTOCOLS = {
-  tencent: {
-    open() {},
-    audio(data) { return data; },
-    end() { return JSON.stringify({ type: "end" }); },
-    parse(raw, channel) {
-      const data = JSON.parse(raw);
-      const code = Number(data.code);
-      if (code !== 0) {
-        const account = Object.hasOwn(TENCENT_ACCOUNT_ERRORS, code);
-        return [{ serviceCode: code, error: !account ? TEMPORARY_ERROR
-          : channel.owner.engine === "large" && code !== 4002 ? LARGE_ENGINE_HINT : TENCENT_ACCOUNT_ERRORS[code], account }];
-      }
-      const events = [{ ack: true }];
-      const result = data.result;
-      const index = Number(result?.index);
-      if (result && index > channel.lastIndex) {
-        const text = String(result.voice_text_str || "").trim();
-        if ([0, 1].includes(Number(result.slice_type))) events.push({ partial: text });
-        if (Number(result.slice_type) === 2) {
-          channel.lastIndex = index;
-          events.push({ final: { start: Number(result.start_time), end: Number(result.end_time), text, speaker: null } });
-        }
-      }
-      if (Number(data.final) === 1) events.push({ done: true });
-      return events;
-    },
-  },
-  // Binary frames: 4-byte header, optional sequence, payload size, gzip payload.
-  doubao: {
-    frame(type, flags, serialization, payload) {
-      const body = zlib.gzipSync(payload);
-      const frame = Buffer.alloc(8 + body.length);
-      frame.set([0x11, (type << 4) | flags, (serialization << 4) | 1, 0]);
-      frame.writeUInt32BE(body.length, 4);
-      body.copy(frame, 8);
-      return frame;
-    },
-    open(socket, channel) {
-      socket.send(this.frame(1, 0, 1, JSON.stringify({
-        user: { uid: "siyuan-meeting" },
-        audio: { format: "pcm", codec: "raw", rate: channel.owner.sampleRate, bits: 16, channel: 1 },
-        request: { model_name: "bigmodel", enable_itn: true, enable_punc: true, show_utterances: true,
-          result_type: "single", end_window_size: 600, enable_speaker_info: true,
-          ...(channel.owner.corpus ? { corpus: channel.owner.corpus } : {}) },
-      })));
-    },
-    audio(data) { return this.frame(2, 0, 0, Buffer.from(data)); },
-    end() { return this.frame(2, 2, 0, Buffer.alloc(0)); },
-    parse(raw) {
-      const buffer = Buffer.from(raw);
-      const type = buffer[1] >> 4;
-      const flags = buffer[1] & 15;
-      if (type === 15) {
-        const code = buffer.readUInt32BE(4);
-        const account = String(code).startsWith("45");
-        return [{ serviceCode: code, error: DOUBAO_ACCOUNT_ERRORS[code]
-          || (account ? "豆包无法处理实时转写请求，实时转写没有进行；录音仍在保存，结束后可以补齐转写。" : TEMPORARY_ERROR), account }];
-      }
-      if (type !== 9) throw new Error("unexpected frame");
-      const offset = flags & 1 ? 8 : 4;
-      const size = buffer.readUInt32BE(offset);
-      let payload = buffer.subarray(offset + 4, offset + 4 + size);
-      if ((buffer[2] & 15) === 1) payload = zlib.gunzipSync(payload);
-      const data = payload.length ? JSON.parse(payload.toString("utf8")) : {};
-      const events = [{ ack: true }];
-      for (const utterance of data.result?.utterances || []) {
-        const text = String(utterance.text || "").trim();
-        if (!utterance.definite) events.push({ partial: text });
-        else {
-          const speaker = Number(utterance.additions?.speaker_id);
-          // Zero-valued fields are omitted by the service.
-          events.push({ final: { start: Number(utterance.start_time ?? 0), end: Number(utterance.end_time), text,
-            speaker: Number.isInteger(speaker) && speaker >= 0 ? speaker : null } });
-        }
-      }
-      if ((flags & 2) === 2) events.push({ done: true });
-      return events;
-    },
-  },
-};
-
-function speakerLabel(speaker) {
-  return speaker === null ? "说话人" : `说话人 ${speaker + 1}`;
-}
 
 function mergeGaps(gaps) {
   const result = [];
@@ -143,7 +45,7 @@ class RealtimeChannel {
     this.sentEnd = 0;
     this.confirmedEnd = 0;
     this.base = null;
-    this.lastIndex = -1;
+    this.buffered = new Map();
     this.retryAt = 0;
     this.nextSendAt = 0;
     this.timer = setInterval(() => this.tick(), 20);
@@ -178,71 +80,40 @@ class RealtimeChannel {
       const url = await this.owner.requestUrl(this.channel);
       if (this.closed || this.ending && !this.queue.length) return;
       const socket = new this.owner.WebSocket(url);
-      socket.binaryType = "arraybuffer";
       this.socket = socket;
       this.ready = false;
       this.base = null;
       this.lastIndex = -1;
-      socket.onopen = () => {
-        if (this.socket !== socket) return;
-        try { this.owner.protocol.open(socket, this); } catch {
-          this.owner.diagnostic({ event: "protocol-open-failed" });
-          this.disconnect();
-        }
-      };
       socket.onmessage = (event) => {
         if (this.socket !== socket) return;
         try {
-          for (const item of this.owner.protocol.parse(event.data, this)) {
-            if (this.socket !== socket) return;
-            if (item.error) {
-              this.owner.diagnostic({ event: "service-error", serviceCode: item.serviceCode });
-              this.rejected = item.account;
-              this.disconnect();
-              this.owner.notice(item.error);
-              return;
-            }
-            if (item.ack && !this.ready) {
-              this.ready = true;
-              this.owner.diagnostic({ event: "connected" });
-              if (this.owner.connections.every((connection) => connection === this || connection.ready)) {
-                this.owner.error = "";
-                this.owner.report();
-              }
-            }
-            const label = "";
-            if (typeof item.partial === "string" && this.base !== null) {
-              this.owner.caption({ channel: this.channel, label, text: item.partial, final: false });
-            }
-            if (item.final && this.base !== null) {
-              const { start, end, text, speaker } = item.final;
-              if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || end > this.sentEnd - this.base + 1000) {
-                this.owner.diagnostic({ event: "invalid-timestamp" });
-                this.disconnect();
-                return;
-              }
-              this.confirmedEnd = Math.max(this.confirmedEnd, Math.min(this.sentEnd, this.base + end));
-              if (text) {
-                this.owner.sentences.push({
-                  startMs: this.base + start,
-                  endMs: Math.min(this.sentEnd, this.base + end),
-                  speaker: speaker ?? 0,
-                  channel: this.channel,
-                  speakerLabel: speakerLabel(speaker),
-                  text,
-                });
-              }
-              this.owner.caption({ channel: this.channel, label: speaker === null ? "" : speakerLabel(speaker), text, final: true });
-            }
-            if (item.done) {
-              this.confirmedEnd = this.sentEnd;
-              this.disconnect(false);
-              this.finishResolve?.();
-              return;
-            }
+          const { code, sentences, final } = JSON.parse(event.data);
+          if (!Number.isInteger(code)) throw new Error("invalid status");
+          if (code !== 0) {
+            this.owner.diagnostic({ event: "service-error", serviceCode: code });
+            this.rejected = Object.hasOwn(TENCENT_ACCOUNT_ERRORS, code);
+            this.disconnect();
+            this.owner.notice(TENCENT_ACCOUNT_ERRORS[code] || TEMPORARY_ERROR);
+            return;
           }
-        } catch {
-          this.owner.diagnostic({ event: "invalid-response" });
+          if (this.ready && sentences == null && final !== 1) throw new Error("missing sentences");
+          if (!this.ready) {
+            this.ready = true;
+            this.owner.diagnostic({ event: "connected" });
+            this.owner.error = "";
+            this.owner.report();
+          }
+          if (sentences != null) {
+            if (!Array.isArray(sentences.sentence_list) || this.base === null) throw new Error("invalid sentences");
+            for (const sentence of sentences.sentence_list) this.receiveSentence(sentence);
+          }
+          if (final === 1) {
+            this.confirmedEnd = this.sentEnd;
+            this.disconnect(false);
+            this.finishResolve?.();
+          }
+        } catch (error) {
+          this.owner.diagnostic({ event: error instanceof RangeError ? "invalid-timestamp" : "invalid-response" });
           this.disconnect();
           this.owner.notice("实时转写返回内容无法读取。");
         }
@@ -278,7 +149,39 @@ class RealtimeChannel {
     }
   }
 
+  receiveSentence({ sentence_id: id, sentence_type: type, sentence, speaker_id: speaker, start_time: start, end_time: end }) {
+    if (!Number.isSafeInteger(id) || id < 0 || ![0, 1].includes(type) || typeof sentence !== "string" ||
+        !Number.isInteger(speaker) || speaker < -1 || speaker > 9) throw new Error("invalid sentence");
+    const label = speaker === -1 ? "" : `说话人 ${speaker + 1}`;
+    // V2 may resend confirmed sentences when speaker clustering catches up.
+    // Only amend unsaved segments, never a block the user may have edited.
+    if (id <= this.lastIndex) {
+      const segment = this.buffered.get(id);
+      if (segment && type === 1 && speaker !== -1) {
+        segment.speaker = speaker;
+        segment.speakerLabel = label;
+      }
+      return;
+    }
+    const text = sentence.trim();
+    if (type === 1) {
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start ||
+          start > this.sentEnd - this.base || end > this.sentEnd - this.base + 1000) throw new RangeError("invalid timestamp");
+      this.lastIndex = id;
+      const endMs = Math.min(this.sentEnd, this.base + end);
+      this.confirmedEnd = Math.max(this.confirmedEnd, endMs);
+      if (text) {
+        const segment = { startMs: this.base + start, endMs, speaker: Math.max(0, speaker),
+          channel: this.channel, speakerLabel: label || "说话人", text };
+        this.buffered.set(id, segment);
+        this.owner.sentences.push(segment);
+      }
+    }
+    this.owner.caption({ channel: this.channel, label, text, final: type === 1 });
+  }
+
   disconnect(unconfirmed = true) {
+    this.buffered.clear();
     clearTimeout(this.handshakeTimer);
     if (unconfirmed && this.base !== null) this.owner.gap(this.confirmedEnd, this.sentEnd, this.channel);
     const socket = this.socket;
@@ -315,7 +218,7 @@ class RealtimeChannel {
       return;
     }
     try {
-      this.socket.send(this.owner.protocol.audio(packet.data));
+      this.socket.send(packet.data);
       this.sentEnd = packet.endMs;
       const duration = packet.endMs - packet.startMs;
       const queuedMs = this.queue.length
@@ -355,19 +258,13 @@ class RealtimeChannel {
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, FINISH_MS);
         this.finishResolve = () => { clearTimeout(timer); resolve(); };
-        try { this.socket.send(this.owner.protocol.end()); } catch { this.finishResolve(); }
+        try { this.socket.send(JSON.stringify({ type: "end" })); } catch { this.finishResolve(); }
       });
     }
     for (const gap of this.pending()) this.owner.gap(gap.startMs, gap.endMs, gap.channel);
     this.queue = [];
     this.disconnect();
     this.finishResolve = null;
-  }
-
-  reject(error) {
-    this.rejected = true;
-    this.owner.notice(error);
-    this.disconnect();
   }
 
   abort() {
@@ -381,18 +278,14 @@ class RealtimeChannel {
 }
 
 class RealtimeTranscriber {
-  constructor({ service, sampleRate, channels, enabled, configured, engine = "large", corpus, requestUrl, emit, caption = () => {}, diagnostic = () => {},
+  constructor({ sampleRate, channels, enabled, configured, requestUrl, emit, caption = () => {}, diagnostic = () => {},
     WebSocket: Socket = globalThis.WebSocket }) {
-    if (!Object.hasOwn(PROTOCOLS, service)) throw new Error("unknown transcription service");
-    this.protocol = PROTOCOLS[service];
     this.diagnostic = diagnostic;
     this.sampleRate = sampleRate;
     this.sourceChannels = channels;
     this.channels = 1;
     this.enabled = enabled;
     this.configured = configured;
-    this.engine = engine;
-    this.corpus = corpus;
     this.requestUrl = requestUrl;
     this.emit = emit;
     this.caption = caption;
@@ -441,6 +334,7 @@ class RealtimeTranscriber {
     const reported = JSON.stringify(update);
     if (!final && !this.sentences.length && reported === this.reported) return;
     this.reported = reported;
+    for (const connection of this.connections) connection.buffered.clear();
     this.emit({ segments: this.sentences.splice(0), ...update });
   }
 
@@ -472,11 +366,6 @@ class RealtimeTranscriber {
       }
     }
     if (Date.now() - this.lastReport >= FLUSH_MS) this.report();
-  }
-
-  // The main window saw the service refuse the account during the handshake.
-  reject(error) {
-    for (const connection of this.connections) connection.reject(error);
   }
 
   async pause() {

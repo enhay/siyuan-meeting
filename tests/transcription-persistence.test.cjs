@@ -56,7 +56,7 @@ test("post-recording policy fills only realtime gaps and leaves full recognition
 test("configuration-only transcription state is distinguished from an actual failure on the persisted path", async (t) => {
   const { RealtimeTranscriber } = require("../capture/realtime.cjs");
   let report;
-  const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1, enabled: true, configured: false, emit: (value) => { report = value; } });
+  const realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 1, enabled: true, configured: false, emit: (value) => { report = value; } });
   realtime.report();
   const persisted = {};
   t.mock.method(store, "updateRecordingTranscription", async (_meeting, _id, patch) => Object.assign(persisted, patch));
@@ -87,7 +87,7 @@ test("transcription acknowledges before IO, reports real work, and releases the 
   };
   const asset = deferred(), recognition = deferred(), saving = deferred(), requested = deferred(), writing = deferred();
   const meeting = { id: "meeting" }, recording = { recordingId: "recording", assetPath: "assets/synthetic.wav", channels: 1 };
-  const manager = new TranscriptionManager({ controller: { storageRoot: dir, getPrefs: () => ({ transcriptionService: "tencent", cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }), recordTranscriptionFailure() {} } });
+  const manager = new TranscriptionManager({ controller: { storageRoot: dir, getPrefs: () => ({ cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }), recordTranscriptionFailure() {} } });
   manager.isConfigured = () => true;
   manager.isFileConfigured = () => true;
   const cloud = require("../src/cloud");
@@ -127,7 +127,7 @@ test("transcription acknowledges before IO, reports real work, and releases the 
   assert.equal(events.at(-1).progress.completedParts, 1);
 
   const error = tencent.serviceError(4004);
-  t.mock.method(tencent, "submit", async () => { throw error; });
+  tencent.submit.mock.mockImplementation(async () => { throw error; });
   await manager.start(meeting, recording);
   assert.equal(persisted.transcriptionStatus, "incomplete");
   assert.equal(events.at(-1).status, "incomplete");
@@ -145,7 +145,7 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
   const file = path.join(root, "source.wav");
   const source = Buffer.concat([wavHeader({ frames: 1600, channels: 2, sampleRate: 16000 }), Buffer.alloc(6400)]);
   fs.writeFileSync(file, source);
-  const plugin = { controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ transcriptionService: "tencent", cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } };
+  const plugin = { controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } };
   const create = () => { const manager = new TranscriptionManager(plugin); manager.isFileConfigured = () => true; return manager; };
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav", channels: 2 };
   const calls = [], persisted = {};
@@ -158,7 +158,7 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
     assert.equal(require("../src/wav").readWavInfo(audio).channels, 1);
   });
   t.mock.method(cloud, "downloadUrl", () => "https://synthetic.invalid/audio.wav");
-  t.mock.method(tencent, "submit", async (_config, _url, _request, _signal, words) => {
+  t.mock.method(tencent, "submit", async (_config, _url, _signal, words) => {
     assert.deepEqual(words, ["星河"]); calls.push("submit"); return "1245";
   });
   t.mock.method(tencent, "query", async () => { throw cloud.failure("连接中断"); });
@@ -171,7 +171,7 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
   assert.deepEqual(manager.readJob(meeting.id, recording.recordingId).hotwords, ["星河"]);
   currentWords = ["新项目"];
   manager = create();
-  t.mock.method(tencent, "query", async (_c, id) => {
+  tencent.query.mock.mockImplementation(async (_c, id) => {
     calls.push(`query:${id}`);
     return [{ startMs: 0, endMs: 100, channel: 0, speaker: 1, text: "预算确认", speakerLabel: "说话人 2" }];
   });
@@ -180,7 +180,7 @@ test("restart queries the submitted task and retries COS cleanup without resubmi
   assert.equal(persisted.fileHotwords, "星河");
   assert.equal(manager.readJob(meeting.id, recording.recordingId).saved, true);
   assert.equal(manager.statusFor(meeting.id, recording.recordingId).progress.phase, "cleanup-failed");
-  t.mock.method(cloud, "remove", async () => { calls.push("delete"); });
+  cloud.remove.mock.mockImplementation(async () => { calls.push("delete"); });
   manager = create();
   await manager.start(meeting, recording, { resume: true, queryOnly: true });
   assert.deepEqual(calls, ["submit", "query:1245", "save", "delete"]);
@@ -198,7 +198,7 @@ test("a lost submit response stays uncertain and reopening never resubmits audio
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "source.wav");
   fs.writeFileSync(file, Buffer.concat([wavHeader({ frames: 1600, channels: 1, sampleRate: 16000 }), Buffer.alloc(3200)]));
-  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ transcriptionService: "tencent", cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } });
+  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } });
   manager.isFileConfigured = () => true;
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
   t.mock.method(store, "getMeeting", async () => meeting);
@@ -209,35 +209,26 @@ test("a lost submit response stays uncertain and reopening never resubmits audio
   t.mock.method(cloud, "downloadUrl", () => "https://synthetic.invalid/audio.wav");
   t.mock.method(tencent, "submit", async () => { throw cloud.failure("连接中断"); });
   await manager.start(meeting, recording);
-  t.mock.method(tencent, "submit", async () => assert.fail("must not repeat an uncertain billable request"));
+  tencent.submit.mock.mockImplementation(async () => assert.fail("must not repeat an uncertain billable request"));
   t.mock.method(cloud, "remove", async () => assert.fail("must not delete audio while its recognition outcome is unknown"));
   await manager.start(meeting, recording, { resume: true, queryOnly: true });
   assert.equal(manager.readJob(meeting.id, recording.recordingId).parts[0].stage, "submitting");
   assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "incomplete");
 });
 
-test("a Doubao submission with a lost response resumes by its original request ID", async (t) => {
-  const cloud = require("../src/cloud");
-  const doubao = require("../src/doubao");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-doubao-resume-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ transcriptionService: "doubao" }) } });
+test("restart leaves an unfinished retired task available for explicit discard without sending it to Tencent", async (t) => {
+  const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-retired-"));
+  t.after(() => fs.rmSync(storageRoot, { recursive: true, force: true }));
+  const manager = new TranscriptionManager({ controller: { storageRoot } });
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
-  const id = "11111111-1111-4111-8111-111111111111", requestId = "22222222-2222-4222-8222-222222222222";
-  manager.saveJob({ id, meetingId: meeting.id, recordingId: recording.recordingId, service: "doubao", bucket: "meeting-1250000000", region: "ap-shanghai", phase: "ready", fingerprint: "old", parts: [{ name: "range-0-0.wav", key: `siyuan-meeting/${id}/0.wav`, stage: "submitting", requestId, submittedAt: Date.now(), startMs: 0, endMs: 1000 }] });
-  t.mock.method(store, "updateRecordingTranscription", async () => {});
-  t.mock.method(store, "transcriptFingerprint", async () => "old");
-  let saved = false;
-  t.mock.method(store, "writeTranscript", async () => { saved = true; });
-  t.mock.method(doubao, "submit", async () => assert.fail("must not submit again"));
-  t.mock.method(doubao, "query", async (_config, taskId) => {
-    assert.equal(taskId, requestId);
-    return [{ startMs: 0, endMs: 100, speaker: 0, speakerLabel: "说话人 1", text: "确认" }];
-  });
-  t.mock.method(cloud, "remove", async () => {});
+  const id = "11111111-1111-4111-8111-111111111111";
+  manager.saveJob({ id, meetingId: meeting.id, recordingId: recording.recordingId, service: "doubao",
+    phase: "ready", parts: [{ key: `siyuan-meeting/${id}/0.wav`, stage: "submitted", taskId: "123" }] });
   await manager.start(meeting, recording, { resume: true, queryOnly: true });
-  assert.equal(saved, true);
-  assert.equal(manager.readJob(meeting.id, recording.recordingId), null);
+  const pending = manager.pendingFor(meeting.id, recording.recordingId);
+  assert.equal(pending.retired, true);
+  assert.equal(pending.canDiscard, true);
+  assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "incomplete");
 });
 
 test("saved recognition results survive a document outage without a second recognition request", async (t) => {
@@ -249,7 +240,7 @@ test("saved recognition results survive a document outage without a second recog
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "source.wav");
   fs.writeFileSync(file, Buffer.concat([wavHeader({ frames: 1600, channels: 1, sampleRate: 16000 }), Buffer.alloc(3200)]));
-  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ transcriptionService: "tencent", cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } });
+  const manager = new TranscriptionManager({ controller: { storageRoot: root, recordTranscriptionFailure() {}, getPrefs: () => ({ cosEndpoint: "https://meeting-1250000000.cos.ap-shanghai.myqcloud.com" }) } });
   manager.isFileConfigured = () => true;
   const meeting = { id: "meeting" }, recording = { recordingId: "audio", assetPath: "assets/source.wav" };
   t.mock.method(store, "getMeeting", async () => meeting);
@@ -265,11 +256,11 @@ test("saved recognition results survive a document outage without a second recog
   t.mock.method(cloud, "remove", async () => assert.fail("must retain audio until text is saved"));
   await manager.start(meeting, recording);
   assert.deepEqual(manager.readJob(meeting.id, recording.recordingId).parts[0].segments, segments);
-  t.mock.method(tencent, "submit", async () => assert.fail("already recognized"));
-  t.mock.method(tencent, "query", async () => assert.fail("result is local"));
+  tencent.submit.mock.mockImplementation(async () => assert.fail("already recognized"));
+  tencent.query.mock.mockImplementation(async () => assert.fail("result is local"));
   let saved;
-  t.mock.method(store, "writeTranscript", async (_m, _r, result) => { saved = result; });
-  t.mock.method(cloud, "remove", async () => {});
+  store.writeTranscript.mock.mockImplementation(async (_m, _r, result) => { saved = result; });
+  cloud.remove.mock.mockImplementation(async () => {});
   await manager.start(meeting, recording, { resume: true, queryOnly: true });
   assert.deepEqual(saved, segments);
   assert.equal(manager.statusFor(meeting.id, recording.recordingId).status, "done");
@@ -294,7 +285,6 @@ test("realtime AppId is discovered once per credential and refreshed after chang
 test("imported M4A submits its original bytes and format, then resumes the saved task without resubmitting", async (t) => {
   const api = require("../src/siyuan-api");
   const cloud = require("../src/cloud");
-  const doubao = require("../src/doubao");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meeting-m4a-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const original = Buffer.from("synthetic-original-audio-bytes");
@@ -306,7 +296,7 @@ test("imported M4A submits its original bytes and format, then resumes the saved
   const recording = { recordingId: "recording", assetPath: "assets/语音备忘录.m4a", source: "import", format: "m4a", seconds: 30 };
   t.mock.method(manager, "isFileConfigured", () => true);
   t.mock.method(manager, "cosConfig", () => ({ bucket: "test-123", region: "ap-shanghai" }));
-  t.mock.method(manager, "config", () => ({ apiKey: "synthetic-api-key", secretId: "AKIDSYNTHETIC", secretKey: "synthetic-key" }));
+  t.mock.method(manager, "config", () => ({ secretId: "AKIDSYNTHETIC", secretKey: "synthetic-key" }));
   t.mock.method(api, "resolveAssetPath", async () => source);
   t.mock.method(store, "getMeeting", async () => meeting);
   t.mock.method(store, "transcriptFingerprint", async () => "same");
@@ -317,22 +307,24 @@ test("imported M4A submits its original bytes and format, then resumes the saved
   t.mock.method(cloud, "upload", async (_config, key, file) => { uploaded = { key, bytes: fs.readFileSync(file) }; });
   t.mock.method(cloud, "remove", async () => {});
   const submissions = [];
-  t.mock.method(cloud, "request", async (request) => {
-    submissions.push(JSON.parse(request.body));
-    return { status: 200, headers: { "x-api-status-code": "20000000" }, text: JSON.stringify({ task_id: "apple-task" }) };
-  });
   let disconnected = true;
-  t.mock.method(doubao, "query", async () => {
+  t.mock.method(cloud, "tcCall", async (_config, _product, _version, action, body) => {
+    if (action === "CreateRecTask") {
+      submissions.push(body);
+      return { Data: { TaskId: 123 } };
+    }
+    assert.equal(action, "DescribeTaskStatus");
+    assert.equal(body.TaskId, 123);
     if (disconnected) throw new Error("connection interrupted");
-    return [{ startMs: 0, endMs: 1000, channel: 0, speaker: 0, text: "测试", speakerLabel: "说话人 1" }];
+    return { Data: { Status: 2, ResultDetail: [{ StartMs: 0, EndMs: 1000, SpeakerId: 0, FinalSentence: "测试" }] } };
   });
   await manager.start(meeting, recording);
   const job = manager.readJob(meeting.id, recording.recordingId);
-  assert.equal(job.parts[0].taskId, job.parts[0].requestId);
+  assert.equal(job.parts[0].taskId, "123");
   assert.equal(job.parts[0].format, "m4a");
   assert.deepEqual(uploaded.bytes, original);
-  assert.deepEqual(submissions.map(({ audio: { url, ...format } }) => format), [{ format: "m4a" }]);
-  assert.equal(new URL(submissions[0].audio.url).pathname, `/${uploaded.key}`);
+  assert.equal(path.extname(uploaded.key), ".m4a");
+  assert.equal(new URL(submissions[0].Url).pathname, `/${uploaded.key}`);
   disconnected = false;
   await manager.start(meeting, recording, { resume: true });
   assert.deepEqual(saved.map(({ text, startMs, endMs }) => ({ text, startMs, endMs })), [{ text: "测试", startMs: 0, endMs: 1000 }]);

@@ -11,8 +11,6 @@
   "capture/realtime.cjs": function (module, exports, require) {
 "use strict";
 
-const zlib = require("node:zlib");
-
 // The service accepts audio at its original rate. Keep at most one allowed
 // packet-gap worth of unsent audio; longer outages are repaired from the WAV.
 const PACKET_MS = 200;
@@ -30,103 +28,7 @@ const TENCENT_ACCOUNT_ERRORS = {
   4004: "腾讯云实时转写额度已用完，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
   4005: "腾讯云账户已欠费，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
 };
-const LARGE_ENGINE_HINT = "腾讯云大模型实时识别未开通或额度不足，实时转写没有进行；录音仍在保存，可在插件设置中改用通用引擎。";
-const DOUBAO_ACCOUNT_ERRORS = {
-  45000010: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。",
-  45000030: "豆包流式语音识别 2.0 尚未开通按小时计费，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
-  45000292: "豆包实时转写额度不足，实时转写没有进行；录音仍在保存，结束后可以补齐转写。",
-};
 const TEMPORARY_ERROR = "实时转写暂时不可用，录音仍在保存；结束后可以补齐转写。";
-
-// Each service turns its wire format into the same events: `ack` (the session
-// accepts audio), `partial`/`final` sentences relative to the session start,
-// `done` after the end of audio, or `error` with `account` set when
-// reconnecting cannot help.
-const PROTOCOLS = {
-  tencent: {
-    open() {},
-    audio(data) { return data; },
-    end() { return JSON.stringify({ type: "end" }); },
-    parse(raw, channel) {
-      const data = JSON.parse(raw);
-      const code = Number(data.code);
-      if (code !== 0) {
-        const account = Object.hasOwn(TENCENT_ACCOUNT_ERRORS, code);
-        return [{ serviceCode: code, error: !account ? TEMPORARY_ERROR
-          : channel.owner.engine === "large" && code !== 4002 ? LARGE_ENGINE_HINT : TENCENT_ACCOUNT_ERRORS[code], account }];
-      }
-      const events = [{ ack: true }];
-      const result = data.result;
-      const index = Number(result?.index);
-      if (result && index > channel.lastIndex) {
-        const text = String(result.voice_text_str || "").trim();
-        if ([0, 1].includes(Number(result.slice_type))) events.push({ partial: text });
-        if (Number(result.slice_type) === 2) {
-          channel.lastIndex = index;
-          events.push({ final: { start: Number(result.start_time), end: Number(result.end_time), text, speaker: null } });
-        }
-      }
-      if (Number(data.final) === 1) events.push({ done: true });
-      return events;
-    },
-  },
-  // Binary frames: 4-byte header, optional sequence, payload size, gzip payload.
-  doubao: {
-    frame(type, flags, serialization, payload) {
-      const body = zlib.gzipSync(payload);
-      const frame = Buffer.alloc(8 + body.length);
-      frame.set([0x11, (type << 4) | flags, (serialization << 4) | 1, 0]);
-      frame.writeUInt32BE(body.length, 4);
-      body.copy(frame, 8);
-      return frame;
-    },
-    open(socket, channel) {
-      socket.send(this.frame(1, 0, 1, JSON.stringify({
-        user: { uid: "siyuan-meeting" },
-        audio: { format: "pcm", codec: "raw", rate: channel.owner.sampleRate, bits: 16, channel: 1 },
-        request: { model_name: "bigmodel", enable_itn: true, enable_punc: true, show_utterances: true,
-          result_type: "single", end_window_size: 600, enable_speaker_info: true,
-          ...(channel.owner.corpus ? { corpus: channel.owner.corpus } : {}) },
-      })));
-    },
-    audio(data) { return this.frame(2, 0, 0, Buffer.from(data)); },
-    end() { return this.frame(2, 2, 0, Buffer.alloc(0)); },
-    parse(raw) {
-      const buffer = Buffer.from(raw);
-      const type = buffer[1] >> 4;
-      const flags = buffer[1] & 15;
-      if (type === 15) {
-        const code = buffer.readUInt32BE(4);
-        const account = String(code).startsWith("45");
-        return [{ serviceCode: code, error: DOUBAO_ACCOUNT_ERRORS[code]
-          || (account ? "豆包无法处理实时转写请求，实时转写没有进行；录音仍在保存，结束后可以补齐转写。" : TEMPORARY_ERROR), account }];
-      }
-      if (type !== 9) throw new Error("unexpected frame");
-      const offset = flags & 1 ? 8 : 4;
-      const size = buffer.readUInt32BE(offset);
-      let payload = buffer.subarray(offset + 4, offset + 4 + size);
-      if ((buffer[2] & 15) === 1) payload = zlib.gunzipSync(payload);
-      const data = payload.length ? JSON.parse(payload.toString("utf8")) : {};
-      const events = [{ ack: true }];
-      for (const utterance of data.result?.utterances || []) {
-        const text = String(utterance.text || "").trim();
-        if (!utterance.definite) events.push({ partial: text });
-        else {
-          const speaker = Number(utterance.additions?.speaker_id);
-          // Zero-valued fields are omitted by the service.
-          events.push({ final: { start: Number(utterance.start_time ?? 0), end: Number(utterance.end_time), text,
-            speaker: Number.isInteger(speaker) && speaker >= 0 ? speaker : null } });
-        }
-      }
-      if ((flags & 2) === 2) events.push({ done: true });
-      return events;
-    },
-  },
-};
-
-function speakerLabel(speaker) {
-  return speaker === null ? "说话人" : `说话人 ${speaker + 1}`;
-}
 
 function mergeGaps(gaps) {
   const result = [];
@@ -154,7 +56,7 @@ class RealtimeChannel {
     this.sentEnd = 0;
     this.confirmedEnd = 0;
     this.base = null;
-    this.lastIndex = -1;
+    this.buffered = new Map();
     this.retryAt = 0;
     this.nextSendAt = 0;
     this.timer = setInterval(() => this.tick(), 20);
@@ -189,71 +91,40 @@ class RealtimeChannel {
       const url = await this.owner.requestUrl(this.channel);
       if (this.closed || this.ending && !this.queue.length) return;
       const socket = new this.owner.WebSocket(url);
-      socket.binaryType = "arraybuffer";
       this.socket = socket;
       this.ready = false;
       this.base = null;
       this.lastIndex = -1;
-      socket.onopen = () => {
-        if (this.socket !== socket) return;
-        try { this.owner.protocol.open(socket, this); } catch {
-          this.owner.diagnostic({ event: "protocol-open-failed" });
-          this.disconnect();
-        }
-      };
       socket.onmessage = (event) => {
         if (this.socket !== socket) return;
         try {
-          for (const item of this.owner.protocol.parse(event.data, this)) {
-            if (this.socket !== socket) return;
-            if (item.error) {
-              this.owner.diagnostic({ event: "service-error", serviceCode: item.serviceCode });
-              this.rejected = item.account;
-              this.disconnect();
-              this.owner.notice(item.error);
-              return;
-            }
-            if (item.ack && !this.ready) {
-              this.ready = true;
-              this.owner.diagnostic({ event: "connected" });
-              if (this.owner.connections.every((connection) => connection === this || connection.ready)) {
-                this.owner.error = "";
-                this.owner.report();
-              }
-            }
-            const label = "";
-            if (typeof item.partial === "string" && this.base !== null) {
-              this.owner.caption({ channel: this.channel, label, text: item.partial, final: false });
-            }
-            if (item.final && this.base !== null) {
-              const { start, end, text, speaker } = item.final;
-              if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || end > this.sentEnd - this.base + 1000) {
-                this.owner.diagnostic({ event: "invalid-timestamp" });
-                this.disconnect();
-                return;
-              }
-              this.confirmedEnd = Math.max(this.confirmedEnd, Math.min(this.sentEnd, this.base + end));
-              if (text) {
-                this.owner.sentences.push({
-                  startMs: this.base + start,
-                  endMs: Math.min(this.sentEnd, this.base + end),
-                  speaker: speaker ?? 0,
-                  channel: this.channel,
-                  speakerLabel: speakerLabel(speaker),
-                  text,
-                });
-              }
-              this.owner.caption({ channel: this.channel, label: speaker === null ? "" : speakerLabel(speaker), text, final: true });
-            }
-            if (item.done) {
-              this.confirmedEnd = this.sentEnd;
-              this.disconnect(false);
-              this.finishResolve?.();
-              return;
-            }
+          const { code, sentences, final } = JSON.parse(event.data);
+          if (!Number.isInteger(code)) throw new Error("invalid status");
+          if (code !== 0) {
+            this.owner.diagnostic({ event: "service-error", serviceCode: code });
+            this.rejected = Object.hasOwn(TENCENT_ACCOUNT_ERRORS, code);
+            this.disconnect();
+            this.owner.notice(TENCENT_ACCOUNT_ERRORS[code] || TEMPORARY_ERROR);
+            return;
           }
-        } catch {
-          this.owner.diagnostic({ event: "invalid-response" });
+          if (this.ready && sentences == null && final !== 1) throw new Error("missing sentences");
+          if (!this.ready) {
+            this.ready = true;
+            this.owner.diagnostic({ event: "connected" });
+            this.owner.error = "";
+            this.owner.report();
+          }
+          if (sentences != null) {
+            if (!Array.isArray(sentences.sentence_list) || this.base === null) throw new Error("invalid sentences");
+            for (const sentence of sentences.sentence_list) this.receiveSentence(sentence);
+          }
+          if (final === 1) {
+            this.confirmedEnd = this.sentEnd;
+            this.disconnect(false);
+            this.finishResolve?.();
+          }
+        } catch (error) {
+          this.owner.diagnostic({ event: error instanceof RangeError ? "invalid-timestamp" : "invalid-response" });
           this.disconnect();
           this.owner.notice("实时转写返回内容无法读取。");
         }
@@ -289,7 +160,39 @@ class RealtimeChannel {
     }
   }
 
+  receiveSentence({ sentence_id: id, sentence_type: type, sentence, speaker_id: speaker, start_time: start, end_time: end }) {
+    if (!Number.isSafeInteger(id) || id < 0 || ![0, 1].includes(type) || typeof sentence !== "string" ||
+        !Number.isInteger(speaker) || speaker < -1 || speaker > 9) throw new Error("invalid sentence");
+    const label = speaker === -1 ? "" : `说话人 ${speaker + 1}`;
+    // V2 may resend confirmed sentences when speaker clustering catches up.
+    // Only amend unsaved segments, never a block the user may have edited.
+    if (id <= this.lastIndex) {
+      const segment = this.buffered.get(id);
+      if (segment && type === 1 && speaker !== -1) {
+        segment.speaker = speaker;
+        segment.speakerLabel = label;
+      }
+      return;
+    }
+    const text = sentence.trim();
+    if (type === 1) {
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start ||
+          start > this.sentEnd - this.base || end > this.sentEnd - this.base + 1000) throw new RangeError("invalid timestamp");
+      this.lastIndex = id;
+      const endMs = Math.min(this.sentEnd, this.base + end);
+      this.confirmedEnd = Math.max(this.confirmedEnd, endMs);
+      if (text) {
+        const segment = { startMs: this.base + start, endMs, speaker: Math.max(0, speaker),
+          channel: this.channel, speakerLabel: label || "说话人", text };
+        this.buffered.set(id, segment);
+        this.owner.sentences.push(segment);
+      }
+    }
+    this.owner.caption({ channel: this.channel, label, text, final: type === 1 });
+  }
+
   disconnect(unconfirmed = true) {
+    this.buffered.clear();
     clearTimeout(this.handshakeTimer);
     if (unconfirmed && this.base !== null) this.owner.gap(this.confirmedEnd, this.sentEnd, this.channel);
     const socket = this.socket;
@@ -326,7 +229,7 @@ class RealtimeChannel {
       return;
     }
     try {
-      this.socket.send(this.owner.protocol.audio(packet.data));
+      this.socket.send(packet.data);
       this.sentEnd = packet.endMs;
       const duration = packet.endMs - packet.startMs;
       const queuedMs = this.queue.length
@@ -366,19 +269,13 @@ class RealtimeChannel {
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, FINISH_MS);
         this.finishResolve = () => { clearTimeout(timer); resolve(); };
-        try { this.socket.send(this.owner.protocol.end()); } catch { this.finishResolve(); }
+        try { this.socket.send(JSON.stringify({ type: "end" })); } catch { this.finishResolve(); }
       });
     }
     for (const gap of this.pending()) this.owner.gap(gap.startMs, gap.endMs, gap.channel);
     this.queue = [];
     this.disconnect();
     this.finishResolve = null;
-  }
-
-  reject(error) {
-    this.rejected = true;
-    this.owner.notice(error);
-    this.disconnect();
   }
 
   abort() {
@@ -392,18 +289,14 @@ class RealtimeChannel {
 }
 
 class RealtimeTranscriber {
-  constructor({ service, sampleRate, channels, enabled, configured, engine = "large", corpus, requestUrl, emit, caption = () => {}, diagnostic = () => {},
+  constructor({ sampleRate, channels, enabled, configured, requestUrl, emit, caption = () => {}, diagnostic = () => {},
     WebSocket: Socket = globalThis.WebSocket }) {
-    if (!Object.hasOwn(PROTOCOLS, service)) throw new Error("unknown transcription service");
-    this.protocol = PROTOCOLS[service];
     this.diagnostic = diagnostic;
     this.sampleRate = sampleRate;
     this.sourceChannels = channels;
     this.channels = 1;
     this.enabled = enabled;
     this.configured = configured;
-    this.engine = engine;
-    this.corpus = corpus;
     this.requestUrl = requestUrl;
     this.emit = emit;
     this.caption = caption;
@@ -452,6 +345,7 @@ class RealtimeTranscriber {
     const reported = JSON.stringify(update);
     if (!final && !this.sentences.length && reported === this.reported) return;
     this.reported = reported;
+    for (const connection of this.connections) connection.buffered.clear();
     this.emit({ segments: this.sentences.splice(0), ...update });
   }
 
@@ -483,11 +377,6 @@ class RealtimeTranscriber {
       }
     }
     if (Date.now() - this.lastReport >= FLUSH_MS) this.report();
-  }
-
-  // The main window saw the service refuse the account during the handshake.
-  reject(error) {
-    for (const connection of this.connections) connection.reject(error);
   }
 
   async pause() {
@@ -1559,8 +1448,7 @@ const remote = require("@electron/remote");
 const meetingStore = require("./meeting-store");
 const api = require("./siyuan-api");
 const tencent = require("./tencent");
-const doubao = require("./doubao");
-const { effectiveHotwords, validateHotwords, doubaoCorpus } = require("./hotwords");
+const { effectiveHotwords, validateHotwords } = require("./hotwords");
 const { recover, finalizeInterrupted } = require("../capture/storage.cjs");
 const { clamp, isBlockId, isAssetPath } = require("./util");
 
@@ -1658,18 +1546,15 @@ class MeetingController {
   }
 
   recordRealtimeDiagnostic(details) {
-    const events = ["connected", "service-error", "socket-error", "socket-close", "invalid-response", "invalid-timestamp", "handshake-timeout", "connection-setup-failed", "protocol-open-failed", "audio-send-failed", "buffer-overflow", "http-response", "network-error"];
+    const events = ["connected", "service-error", "socket-error", "socket-close", "invalid-response", "invalid-timestamp", "handshake-timeout", "connection-setup-failed", "audio-send-failed", "buffer-overflow"];
     if (!events.includes(details.event)) return;
     const diagnostic = {
       at: new Date().toISOString(), meetingId: this.state.meeting?.id || "", recordingId: this.state.recordingId || "",
-      service: this.state.realtimeService, event: details.event,
+      service: "tencent", event: details.event,
       ready: typeof details.ready === "boolean" ? details.ready : null,
       closeCode: Number.isInteger(details.closeCode) ? details.closeCode : null,
       clean: typeof details.clean === "boolean" ? details.clean : null,
       serviceCode: Number.isInteger(details.serviceCode) ? details.serviceCode : null,
-      httpStatus: Number.isInteger(details.httpStatus) ? details.httpStatus : null,
-      networkError: /^net::ERR_[A-Z_]+$/.test(details.networkError || "") ? details.networkError : "",
-      requestId: /^[a-f0-9-]{16,64}$/i.test(details.requestId || "") ? details.requestId : "",
     };
     try {
       fs.mkdirSync(this.storageRoot, { recursive: true, mode: 0o700 });
@@ -1731,8 +1616,6 @@ class MeetingController {
       realtimeConnected: false,
       realtimeEnabled: false,
       realtimeConfigured: false,
-      realtimeEngine: "large",
-      realtimeService: "doubao",
       saveFailed: false,
       savingStage: "",
       savedAt: 0,
@@ -1750,10 +1633,8 @@ class MeetingController {
       deviceId: "",
       opacity: 0.9,
       notebookId: "",
-      transcriptionService: "doubao",
       cosEndpoint: "",
       realtimeTranscription: true,
-      realtimeEngine: "large",
       floatCaptions: true,
       autoFillGaps: true,
       hotwords: [],
@@ -2012,7 +1893,7 @@ class MeetingController {
   async beginRecording({ meeting, online, deviceId, fromUM10S }) {
     if (!meeting.isMeeting) throw new Error("这篇文档不是会议文档");
     const hotwords = effectiveHotwords(this.prefs.hotwords, meeting);
-    if (this.prefs.realtimeTranscription !== false) validateHotwords(hotwords, this.plugin.transcription.service());
+    if (this.prefs.realtimeTranscription !== false) validateHotwords(hotwords);
 
     this.prefs.mode = online ? "online" : "offline";
     if (!fromUM10S) this.prefs.deviceId = deviceId;
@@ -2041,9 +1922,7 @@ class MeetingController {
     this.state.realtimeNotice = "";
     this.state.realtimeConnected = false;
     this.state.realtimeEnabled = this.prefs.realtimeTranscription !== false;
-    this.state.realtimeService = this.plugin.transcription.service();
-    this.state.realtimeConfigured = this.plugin.transcription.isConfigured(this.state.realtimeService);
-    this.state.realtimeEngine = this.prefs.realtimeEngine === "general" ? "general" : "large";
+    this.state.realtimeConfigured = this.plugin.transcription.isConfigured();
     this.state.realtimeHotwords = hotwords;
     this.state.phase = "preparing";
     this.state.error = "";
@@ -2078,11 +1957,8 @@ class MeetingController {
           online: Boolean(online),
           deviceId,
           realtime: {
-            service: this.state.realtimeService,
             enabled: this.state.realtimeEnabled,
             configured: this.state.realtimeConfigured,
-            engine: this.state.realtimeEngine,
-            ...(this.state.realtimeEnabled && this.state.realtimeService === "doubao" ? doubaoCorpus(this.state.realtimeHotwords) : {}),
           },
           meta: {
             recordingId: this.state.recordingId,
@@ -2245,35 +2121,6 @@ class MeetingController {
     });
 
     remote.require(path.join(root, "permissions.cjs")).installMediaPermissions(capture.webContents);
-    // Doubao accepts its key only in request headers. The capture window opens
-    // the connection without it and the main window adds the headers here.
-    const doubaoFilter = { urls: [`${new URL(doubao.REALTIME_URL).origin}/*`] };
-    isolated.webRequest.onBeforeSendHeaders(doubaoFilter, (details, callback) => {
-      let headers = {};
-      try {
-        if (this.isBusy() && this.state.realtimeService === "doubao") {
-          headers = doubao.realtimeHeaders(this.plugin.transcription.config("doubao"));
-        }
-      } catch {
-        // Without a usable key the service refuses the handshake below.
-      }
-      callback({ requestHeaders: { ...details.requestHeaders, ...headers } });
-    });
-    // A refused key closes the handshake without a message the capture window
-    // can read, so it would otherwise reconnect for the whole segment.
-    isolated.webRequest.onHeadersReceived(doubaoFilter, (details, callback) => {
-      const headers = details.responseHeaders || {};
-      const logId = Object.entries(headers).find(([name]) => name.toLowerCase() === "x-tt-logid")?.[1]?.[0] || "";
-      this.recordRealtimeDiagnostic({ event: "http-response", httpStatus: details.statusCode, requestId: logId });
-      if ([401, 403].includes(details.statusCode) && !capture.isDestroyed()) {
-        capture.webContents.send(this.channel, { type: "realtime-rejected", recordingId: this.state.recordingId,
-          error: "豆包验证未通过，实时转写没有进行；录音仍在保存，请检查插件设置中的 API Key。" });
-      }
-      callback({});
-    });
-    isolated.webRequest.onErrorOccurred(doubaoFilter, (details) => {
-      this.recordRealtimeDiagnostic({ event: "network-error", networkError: details.error });
-    });
     isolated.setDisplayMediaRequestHandler(async (request, callback) => {
       try {
         if (
@@ -2353,12 +2200,10 @@ class MeetingController {
         const reply = { type: "realtime-signed", requestId: message.requestId };
         try {
           if (!this.isBusy() || message.recordingId !== this.state.recordingId ||
-              ![0, 1].includes(message.audioChannel) || (!this.state.online && message.audioChannel !== 0)) return;
-          reply.url = this.state.realtimeService === "doubao" ? doubao.REALTIME_URL
-            : tencent.signRealtimeUrl(await this.plugin.transcription.realtimeConfig(), {
-              voiceId: crypto.randomUUID(), sampleRate: 16000, engine: this.state.realtimeEngine,
-              hotwords: this.state.realtimeHotwords,
-            });
+              message.audioChannel !== 0) return;
+          reply.url = tencent.signRealtimeUrl(await this.plugin.transcription.realtimeConfig(), {
+            hotwords: this.state.realtimeHotwords,
+          });
         } catch (error) {
           reply.error = error.userMessage || "实时转写暂时不可用，录音仍在保存。";
         }
@@ -3058,8 +2903,6 @@ class MeetingController {
         this.isolated.setDisplayMediaRequestHandler(null);
         this.isolated.setPermissionCheckHandler(null);
         this.isolated.setPermissionRequestHandler(null);
-        this.isolated.webRequest.onBeforeSendHeaders(null);
-        this.isolated.webRequest.onHeadersReceived(null);
       } catch {
         // session may already be destroyed
       }
@@ -3068,124 +2911,6 @@ class MeetingController {
 }
 
 module.exports = { MeetingController, ACTIVE_PHASES };
-
-  },
-  "src/doubao.js": function (module, exports, require) {
-"use strict";
-
-const crypto = require("node:crypto");
-const cloud = require("./cloud");
-const { doubaoCorpus } = require("./hotwords");
-
-const HOST = "openspeech.bytedance.com";
-// https://docs.volcengine.com/docs/DoubaoVoice/bidirectional-streaming-automatic-speech-recognition-websocket
-// The key travels only in request headers, which the main window adds to the
-// capture window's connection.
-const REALTIME_URL = `wss://${HOST}/api/v3/sauc/bigmodel_async`;
-const REALTIME_RESOURCE = "volc.seedasr.sauc.duration";
-const FILE_RESOURCE = "volc.seedasr.auc";
-
-function isConfigured(config) {
-  const apiKey = config?.apiKey;
-  return typeof apiKey === "string" && /^[\x21-\x7e]+$/.test(apiKey.trim());
-}
-
-function requireConfig(config) {
-  if (!isConfigured(config)) {
-    const message = "请先在插件设置中填写豆包 API Key";
-    throw Object.assign(new Error(message), { code: "INVALID_CONFIGURATION", userMessage: message });
-  }
-}
-
-function realtimeHeaders(config) {
-  requireConfig(config);
-  return {
-    "X-Api-Key": config.apiKey.trim(),
-    "X-Api-Resource-Id": REALTIME_RESOURCE,
-    "X-Api-Request-Id": crypto.randomUUID(),
-    "X-Api-Connect-Id": crypto.randomUUID(),
-  };
-}
-
-function serviceError(code, requestId = "") {
-  const messages = {
-    45000001: "豆包无法处理这次转写，请稍后手动重试",
-    45000002: "这次提交的录音没有内容，请检查录音后重试",
-    45000010: "豆包验证未通过，请检查插件设置中的 API Key",
-    45000030: "豆包录音文件标准版 2.0 尚未开通，请在火山引擎控制台开通后重试",
-    45000151: "豆包无法读取这段录音，请检查录音能否正常播放后重试",
-    45000292: "豆包转写额度不足，请补充额度后重试",
-    55000031: "豆包当前繁忙，请稍后手动重试",
-  };
-  const error = new Error(messages[Number(code)] || "豆包暂时未能完成转写，请稍后手动重试");
-  error.userMessage = error.message;
-  error.serviceCode = Number(code) || 0;
-  error.requestId = String(requestId || "");
-  return error;
-}
-
-function responseError(responseIssue) {
-  const message = "豆包返回的转写不完整，请稍后手动重试";
-  return Object.assign(new Error(message), { code: "INVALID_RESPONSE", responseIssue, userMessage: message });
-}
-
-// The service omits zero-valued fields, so a missing start time means 0.
-function parseResult(result) {
-  const utterances = result?.result?.utterances;
-  if (!Array.isArray(utterances) || (!utterances.length && String(result.result.text || "").trim())) throw responseError("missing-result");
-  const sentences = [];
-  for (const utterance of utterances) {
-    if (typeof utterance?.text !== "string") throw responseError("invalid-sentence");
-    const text = utterance.text.trim();
-    if (!text) continue;
-    const startMs = Number(utterance.start_time ?? 0);
-    const endMs = Number(utterance.end_time);
-    const speaker = Number(utterance.additions?.speaker_id ?? 0);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs < startMs ||
-        !Number.isInteger(speaker) || speaker < 0) throw responseError("invalid-timestamp");
-    sentences.push({ startMs, endMs, speaker, channel: 0, text });
-  }
-  return sentences.map((sentence) => ({ ...sentence, speakerLabel: `说话人 ${sentence.speaker + 1}` }))
-    .sort((a, b) => a.startMs - b.startMs);
-}
-
-async function fileRequest(config, action, requestId, body, signal) {
-  requireConfig(config);
-  const payload = JSON.stringify(body);
-  const response = await cloud.request({ hostname: HOST, path: `/api/v3/auc/bigmodel/${action}`,
-    headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload),
-      "X-Api-Key": config.apiKey.trim(), "X-Api-Resource-Id": FILE_RESOURCE,
-      "X-Api-Request-Id": requestId, "X-Api-Sequence": "-1" }, body: payload, signal });
-  const status = Number(response.headers["x-api-status-code"]);
-  if (response.status !== 200 || ![20000000, 20000001, 20000002, 20000003].includes(status)) {
-    throw Object.assign(serviceError(status, response.headers["x-tt-logid"]), {
-      httpStatus: response.status, rejected: status >= 45000000 && status < 50000000,
-      terminal: action === "query" && [45000002, 45000131, 45000132, 45000151].includes(status),
-    });
-  }
-  return { status, body: response.text ? cloud.json(response) : {} };
-}
-
-async function submit(config, url, requestId, signal, hotwords = [], audio = { format: "wav", rate: 16000, bits: 16, channel: 1 }) {
-  const result = await fileRequest(config, "submit", requestId, {
-    user: { uid: "siyuan-meeting" }, audio: { url, ...audio },
-    request: { model_name: "bigmodel", enable_itn: true, enable_punc: true,
-      enable_speaker_info: true, show_utterances: true, ssd_version: "300", ...doubaoCorpus(hotwords) },
-  }, signal);
-  if (result.status !== 20000000) {
-    throw cloud.failure("豆包未返回任务编号，请检查云端任务后再操作");
-  }
-  return requestId;
-}
-
-async function query(config, taskId, signal) {
-  const result = await fileRequest(config, "query", taskId, {}, signal);
-  if ([20000001, 20000002].includes(result.status)) return null;
-  if (result.status === 20000003) return [];
-  return parseResult(result.body);
-}
-
-module.exports = { REALTIME_URL, isConfigured, realtimeHeaders, serviceError, parseResult, submit, query };
 
   },
   "src/hotwords.js": function (module, exports, require) {
@@ -3204,28 +2929,20 @@ function effectiveHotwords(globalWords, meeting = {}) {
   ]).filter((word) => !excluded.has(word));
 }
 
-function validateHotwords(value, service) {
+function validateHotwords(value) {
   const words = parseHotwords(value);
-  const limit = service === "tencent" ? 128 : 5000;
-  if (words.length > limit) throw new Error(`${service === "tencent" ? "腾讯云" : "豆包"}最多支持 ${limit} 个热词，请减少后再试`);
-  const tooLong = words.find((word) => service === "tencent"
-    ? Buffer.byteLength(word, "utf8") > 30
-    : [...word].length > 30 || (word.match(/\p{Script=Han}/gu) || []).length > 10);
+  if (words.length > 128) throw new Error("腾讯云最多支持 128 个热词，请减少后再试");
+  const tooLong = words.find((word) => Buffer.byteLength(word, "utf8") > 30);
   if (tooLong) throw new Error(`热词“${tooLong}”过长，请使用简短的人名或术语（中文最多 10 字，英文最多 30 字母）`);
   return words;
 }
 
 function tencentHotwords(words) {
   // Ordinary emphasis; never opt users into forced homophone replacement.
-  return validateHotwords(words, "tencent").map((word) => `${word}|5`).join(",");
+  return validateHotwords(words).map((word) => `${word}|5`).join(",");
 }
 
-function doubaoCorpus(words) {
-  const hotwords = validateHotwords(words, "doubao").map((word) => ({ word }));
-  return hotwords.length ? { corpus: { context: JSON.stringify({ hotwords }) } } : {};
-}
-
-module.exports = { parseHotwords, effectiveHotwords, validateHotwords, tencentHotwords, doubaoCorpus };
+module.exports = { parseHotwords, effectiveHotwords, validateHotwords, tencentHotwords };
 
   },
   "src/icons.js": function (module, exports, require) {
@@ -6165,27 +5882,24 @@ function signature(secretKey, source) {
   return crypto.createHmac("sha1", secretKey).update(source).digest("base64");
 }
 
-// Realtime engines selectable in the meeting settings; the large model is
-// billed separately and has no free quota.
-const REALTIME_ENGINES = { large: "16k_zh_en", general: "16k_zh" };
-
-// https://cloud.tencent.com/document/product/1093/48982
+// https://cloud.tencent.com/document/product/1093/131127
 // `now` is a Unix timestamp in seconds. Only the main window calls this function.
-function signRealtimeUrl(config, { voiceId = crypto.randomUUID(), sampleRate = 16000, engine = "large", hotwords = [],
+function signRealtimeUrl(config, { voiceId = crypto.randomUUID(), sampleRate = 16000, hotwords = [],
   now = Math.floor(Date.now() / 1000) } = {}) {
   requireConfig(config);
   if (!/^\d+$/.test(String(config.appId || ""))) throw new Error("腾讯云账号信息尚未取得");
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(voiceId) || !Number.isSafeInteger(now) || now < 0 ||
-      Number(sampleRate) !== 16000 || !Object.hasOwn(REALTIME_ENGINES, engine)) {
+      Number(sampleRate) !== 16000) {
     throw new Error("无法开始实时转写，请重新开始录音后再试");
   }
   const params = {
-    engine_model_type: REALTIME_ENGINES[engine],
+    engine_model_type: "16k_zh_en_meeting_speaker",
     expired: now + 3600,
     max_speak_time: 20000,
     needvad: 1,
     nonce: crypto.randomInt(1, 1000000000),
     secretid: config.secretId,
+    speaker_diarization: 1,
     timestamp: now,
     vad_silence_time: 600,
     voice_format: 1,
@@ -6227,11 +5941,11 @@ async function getAppId(config) {
   return String(result.AppId);
 }
 
-async function submit(config, url, requestId, signal, hotwords = []) {
+async function submit(config, url, signal, hotwords = []) {
   requireConfig(config);
   const hotwordList = tencentHotwords(hotwords);
   const result = await cloud.tcCall(config, "asr", "2019-06-14", "CreateRecTask", {
-    EngineModelType: "16k_zh_en_2.0", ChannelNum: 1, ResTextFormat: 1,
+    EngineModelType: "16k_zh_en_meeting", ChannelNum: 1, ResTextFormat: 1,
     SourceType: 0, Url: url, SpeakerDiarization: 1,
     ...(hotwordList ? { HotwordList: hotwordList } : {}),
   }, signal);
@@ -6305,12 +6019,17 @@ const { EventEmitter } = require("node:events");
 const api = require("./siyuan-api");
 const meetingStore = require("./meeting-store");
 const tencent = require("./tencent");
-const doubao = require("./doubao");
 const { effectiveHotwords, validateHotwords } = require("./hotwords");
-
-const CLIENTS = { doubao, tencent };
 const { wavParts } = require("./wav");
 const { mergeGaps } = require("../capture/realtime.cjs");
+
+const MAX_FILE_BYTES = 1000000000;
+
+// Completed results can still be saved locally. Never send another provider's tasks to Tencent.
+function isRetired(job) {
+  return job.service !== "tencent" && !job.saved && !job.failed &&
+    (job.phase === "preparing" || job.parts.some((part) => part.stage !== "done"));
+}
 
 function secret(plugin, name) {
   return plugin.getSecret?.(name) || globalThis.window?.siyuan?.config?.secrets?.items?.find((item) => item?.name === name)?.value || "";
@@ -6351,40 +6070,31 @@ class TranscriptionManager {
 
   isRunning(recordingId) { return this.jobs.has(recordingId); }
 
-  // One service serves both realtime and post-meeting transcription.
-  service() {
-    return this.plugin.controller.getPrefs().transcriptionService === "tencent" ? "tencent" : "doubao";
-  }
-
-  config(service = this.service()) {
-    if (service === "doubao") return { service, apiKey: secret(this.plugin, "meeting.doubao.apiKey") };
+  config() {
     return {
-      service,
       secretId: secret(this.plugin, "meeting.tencent.secretId"),
       secretKey: secret(this.plugin, "meeting.tencent.secretKey"),
     };
   }
 
-  isConfigured(service = this.service()) {
-    return CLIENTS[service].isConfigured(this.config(service));
+  isConfigured() {
+    return tencent.isConfigured(this.config());
   }
 
   cosConfig() {
     const prefs = this.plugin.controller.getPrefs();
-    return { ...this.config("tencent"), ...cloud.parseCosEndpoint(prefs.cosEndpoint) };
+    return { ...this.config(), ...cloud.parseCosEndpoint(prefs.cosEndpoint) };
   }
 
   isFileConfigured() {
-    try { return this.isConfigured() && tencent.isConfigured(this.cosConfig()); }
+    try { return tencent.isConfigured(this.cosConfig()); }
     catch { return false; }
   }
 
-  async testConnection({ service, apiKey, secretId, secretKey, cosEndpoint }, cancelSignal) {
-    const client = Object.hasOwn(CLIENTS, service) && CLIENTS[service];
-    const config = service === "tencent" ? { secretId, secretKey } : { apiKey };
-    if (!client || !client.isConfigured(config)) throw cloud.failure("请填写所选转写服务的密钥");
-    const cos = { secretId, secretKey, ...cloud.parseCosEndpoint(cosEndpoint) };
-    if (!tencent.isConfigured(cos)) throw cloud.failure("请填写 COS 的 SecretId 和 SecretKey");
+  async testConnection({ secretId, secretKey, cosEndpoint }, cancelSignal) {
+    const config = { secretId, secretKey };
+    if (!tencent.isConfigured(config)) throw cloud.failure("请填写腾讯云 SecretId 和 SecretKey");
+    const cos = { ...config, ...cloud.parseCosEndpoint(cosEndpoint) };
     const file = path.join(window.siyuan.config.system.dataDir, "plugins", this.plugin.name, "capture", "connection-test.wav");
     if (!fs.existsSync(file)) throw cloud.failure("插件缺少测试录音，请检查安装文件");
     const id = crypto.randomUUID();
@@ -6397,8 +6107,8 @@ class TranscriptionManager {
     let problem;
     try {
       await cloud.upload(cos, key, file, signal);
-      const task = await client.submit(config, cloud.downloadUrl(cos, key), id, signal);
-      while (await client.query(config, task, signal) === null) await delay(2000, undefined, { signal });
+      const task = await tencent.submit(config, cloud.downloadUrl(cos, key), signal);
+      while (await tencent.query(config, task, signal) === null) await delay(2000, undefined, { signal });
     } catch (error) {
       problem = timeout.aborted ? "测试超时，尚未确认会后识别结果" : signal.aborted ? "测试已停止" : error.message;
     } finally {
@@ -6412,7 +6122,7 @@ class TranscriptionManager {
   }
 
   async realtimeConfig() {
-    const config = this.config("tencent");
+    const config = this.config();
     const key = crypto.createHash("sha256").update(`${config.secretId}:${config.secretKey}`).digest("hex");
     if (!this.appIds.has(key)) {
       const promise = tencent.getAppId(config).catch((error) => { this.appIds.delete(key); throw error; });
@@ -6431,7 +6141,7 @@ class TranscriptionManager {
     try {
       const job = JSON.parse(fs.readFileSync(file, "utf8"));
       if (job.meetingId !== meetingId || job.recordingId !== recordingId ||
-          !Object.hasOwn(CLIENTS, job.service) || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
+          !["tencent", "doubao"].includes(job.service) || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
           job.parts.some((part, index) => !["wav", "mp3", "m4a"].includes(part.format || "wav") ||
             part.key !== `siyuan-meeting/${job.id}/${index}.${part.format || "wav"}`)) throw new Error("invalid job");
       return job;
@@ -6451,11 +6161,14 @@ class TranscriptionManager {
 
   pendingFor(meetingId, recordingId) {
     const job = this.readJob(meetingId, recordingId);
-    return job ? { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase, canDiscard: job.failed || job.parts.every((part) => part.stage === "done") } : null;
+    if (!job) return null;
+    const retired = isRetired(job);
+    return { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase, retired,
+      canDiscard: retired || job.failed || job.parts.every((part) => part.stage === "done") };
   }
 
   async cleanup(job, signal) {
-    const config = { ...this.config("tencent"), bucket: job.bucket, region: job.region };
+    const config = { ...this.config(), bucket: job.bucket, region: job.region };
     for (const part of job.parts) {
       if (!part.deleted && part.stage !== "prepared") {
         await cloud.remove(config, part.key, signal);
@@ -6503,6 +6216,10 @@ class TranscriptionManager {
     if (this.closing || this.jobs.has(recording.recordingId)) return;
     if (!recording.assetPath) throw new Error("录音保存完成后才能转写");
     let job = this.readJob(meeting.id, recording.recordingId);
+    if (job && isRetired(job)) {
+      this.notify(meeting, recording.recordingId, "incomplete", "原转写服务已停用，请放弃未完成的任务后重新识别");
+      return;
+    }
     if (!resume && job && !job.failed && !job.saved) throw new Error("这段录音还有未完成任务，请先继续原任务，避免重复识别");
     const controller = new AbortController();
     const { signal } = controller;
@@ -6536,8 +6253,7 @@ class TranscriptionManager {
         if (queryOnly) return;
         if (!this.isFileConfigured()) throw cloud.failure("请先在插件设置中配置转写服务和腾讯云 COS");
         const currentMeeting = await meetingStore.getMeeting(meeting.id);
-        const service = this.service();
-        const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting), service);
+        const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting));
         const absolute = await api.resolveAssetPath(recording.assetPath);
         if (!absolute) throw cloud.failure("录音尚未同步到本机，请同步后重试");
         const ranges = gapsOnly ? mergeGaps((recording.gaps || []).map((gap) => ({ ...gap, channel: 0 }))) : [{}];
@@ -6547,7 +6263,7 @@ class TranscriptionManager {
         }
         const cos = this.cosConfig();
         job = { id: crypto.randomUUID(), meetingId: meeting.id, recordingId: recording.recordingId,
-          service, bucket: cos.bucket, region: cos.region, createdAt: Date.now(),
+          service: "tencent", bucket: cos.bucket, region: cos.region, createdAt: Date.now(),
           hotwords,
           fingerprint: expectedFingerprint ?? await meetingStore.transcriptFingerprint(meeting, recording.recordingId),
           gapsOnly, phase: "preparing", parts: [] };
@@ -6558,25 +6274,24 @@ class TranscriptionManager {
           if (!["wav", "mp3", "m4a"].includes(format) ||
               path.extname(absolute).toLowerCase() !== `.${format}`) throw cloud.failure("导入录音的格式信息无效，请重新导入原文件");
           if (gapsOnly) throw cloud.failure("导入的录音请使用整段转写");
-          const maxBytes = job.service === "doubao" ? 512000000 - 1 : 1000000000;
           const stat = await fs.promises.stat(absolute);
           if (!stat.isFile() || !stat.size || !Number.isFinite(recording.seconds) || recording.seconds <= 0) {
             throw cloud.failure("导入录音不完整，请检查附件后重新导入");
           }
-          if (stat.size > maxBytes || recording.seconds >= 5 * 3600) {
-            throw cloud.failure("这份导入录音超过所选服务的文件大小或 5 小时时长限制，请分割后导入；原附件已保留");
+          if (stat.size > MAX_FILE_BYTES || recording.seconds >= 5 * 3600) {
+            throw cloud.failure("这份导入录音超过腾讯云 1 GB 文件大小或 5 小时时长限制，请分割后导入；原附件已保留");
           }
           const name = `original.${format}`;
           await fs.promises.copyFile(absolute, path.join(dir, name));
           signal.throwIfAborted();
           job.parts.push({ name, format, original: true, startMs: 0, endMs: recording.seconds * 1000,
-            key: `siyuan-meeting/${job.id}/0.${format}`, stage: "prepared", requestId: crypto.randomUUID() });
+            key: `siyuan-meeting/${job.id}/0.${format}`, stage: "prepared" });
         } else {
           for (const [index, range] of ranges.entries()) {
             for await (const part of wavParts(absolute, { ...range, signal, directory: dir, prefix: `range-${index}`,
-              maxBytes: job.service === "doubao" ? 512000000 - 1 : 1000000000 })) {
+              maxBytes: MAX_FILE_BYTES })) {
               job.parts.push({ name: path.basename(part.file), startMs: part.startMs, endMs: part.endMs,
-                key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared", requestId: crypto.randomUUID() });
+                key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared" });
             }
           }
         }
@@ -6594,19 +6309,13 @@ class TranscriptionManager {
         job.phase = "ready";
         this.saveJob(job);
       }
-      const config = this.config(job.service);
-      const cos = { ...this.config("tencent"), bucket: job.bucket, region: job.region };
+      const config = this.config();
+      const cos = { ...config, bucket: job.bucket, region: job.region };
       await this.setState(meeting, recording.recordingId, "processing", "", {}, { publish: false });
       publish("preparing", { partCount: job.parts.length, completedParts: job.parts.filter((part) => part.stage === "done").length });
       for (const part of job.parts) {
         if (part.stage === "done") continue;
         signal.throwIfAborted();
-        if (job.service === "doubao" && part.stage === "submitting" && !part.taskId) {
-          await doubao.query(config, part.requestId, signal);
-          part.taskId = part.requestId;
-          part.stage = "submitted";
-          this.saveJob(job);
-        }
         if (part.stage === "submitting" && !part.taskId) {
           // A lost submit response cannot prove whether a billable task exists.
           if (Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
@@ -6628,7 +6337,7 @@ class TranscriptionManager {
           this.saveJob(job);
           publish("submitting");
           try {
-            part.taskId = await CLIENTS[job.service].submit(config, cloud.downloadUrl(cos, part.key), part.requestId, signal, job.hotwords, part.original ? { format: part.format } : undefined);
+            part.taskId = await tencent.submit(config, cloud.downloadUrl(cos, part.key), signal, job.hotwords);
           } catch (error) {
             if (error.rejected) { part.stage = "rejected"; job.failed = true; this.saveJob(job); }
             throw error;
@@ -6640,13 +6349,13 @@ class TranscriptionManager {
         publish("recognizing");
         while (true) {
           signal.throwIfAborted();
-          if (job.service === "tencent" && Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
+          if (Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
             job.failed = true;
             this.saveJob(job);
             throw cloud.failure("云端任务已超过查询有效期，请重新识别整段");
           }
           let segments;
-          try { segments = await CLIENTS[job.service].query(config, part.taskId, signal); }
+          try { segments = await tencent.query(config, part.taskId, signal); }
           catch (error) {
             if (error.terminal) { job.failed = true; this.saveJob(job); }
             throw error;
@@ -6706,8 +6415,7 @@ class TranscriptionManager {
     if (this.isRunning(recording.recordingId)) return;
     const job = this.readJob(meeting.id, recording.recordingId);
     if (!job) return;
-    // Only completed recognition can be discarded without cutting off a provider download.
-    if (!job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
+    if (!isRetired(job) && !job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
     await this.cleanup(job);
     await this.setState(meeting, recording.recordingId, job.saved ? "done" : "incomplete", "");
   }
@@ -8338,7 +8046,7 @@ function updateSegmentTask(state, recording, card, actionsHost = card) {
   button.disabled = running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed);
   button.setAttribute("aria-busy", String(running));
   const resume = host.querySelector('[data-action="resume-task"]');
-  resume.hidden = !taskPending;
+  resume.hidden = !taskPending || taskPending.retired;
   resume.disabled = running;
   if (taskPending) rootSetText(resume, taskPending.saved ? "重试清理云端录音" : taskPending.failed ? "清理失败任务" : "继续原任务");
   const discard = host.querySelector('[data-action="discard-task"]');
@@ -8965,10 +8673,11 @@ function renderTaskFeedback(state, area) {
     feedback.setAttribute("role", "alert");
     feedback.append(h("span", "", `${recordingTitle(recording.index)} · ${transcriptionTaskText(task)}`));
     const pending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
+    area.append(feedback);
+    if (pending?.retired) continue;
     const retry = h("button", "meeting-link", pending ? pending.saved ? "重试清理" : "继续原任务" : "重新识别整段");
     retry.onclick = () => pending ? void continueTranscription(state, recording) : void startTranscription(state, recording);
     feedback.append(retry);
-    area.append(feedback);
   }
   const processing = activeTasks.length > 0;
   if (processing) {
@@ -10128,13 +9837,10 @@ function hotwordTag(word, remove, global = false) {
   return tag;
 }
 
-function hotwordServiceHint(service) {
-  return service === "doubao"
-    ? "豆包实时转写只使用前 100 tokens 内的热词，超出部分由服务端截断；请保留少量关键热词，本场补充优先。会后识别最多支持 5000 个词。"
-    : "腾讯云合并后最多支持 128 个热词，单词最多 10 个汉字或 30 个英文字母。";
-}
 
-function createHotwordEditor(initial, service) {
+const HOTWORD_HINT = "腾讯云合并后最多支持 128 个热词，单词最多 10 个汉字或 30 个英文字母。";
+
+function createHotwordEditor(initial) {
   const element = h("div", "meeting-hotword-editor");
   const preview = h("div", "meeting-hotwords__tags");
   const input = h("textarea", "b3-text-field meeting-hotwords__input");
@@ -10155,7 +9861,7 @@ function createHotwordEditor(initial, service) {
     }, true)));
     if (!words.length) preview.append(h("span", "meeting-hotwords__hint", "尚未添加常用热词"));
   };
-  const read = () => validateHotwords(input.value, service());
+  const read = () => validateHotwords(input.value);
   toggle.onclick = () => {
     if (!input.hidden) {
       try { input.value = read().join("\n"); } catch (failure) { error.textContent = failure.message; return; }
@@ -10180,9 +9886,8 @@ function renderMeetingHotwords(state) {
   const container = state.hotwordsContainer;
   if (!container || !state.meeting?.isMeeting || state.hotwordsSaving) return;
   const prefs = state.controller.getPrefs();
-  const service = prefs.transcriptionService === "tencent" ? "tencent" : "doubao";
   const key = JSON.stringify([prefs.hotwords, state.meeting.hotwords, state.meeting.excludedHotwords,
-    state.meeting.useGlobalHotwords, service]);
+    state.meeting.useGlobalHotwords]);
   if (state.hotwordsKey === key) return;
   state.hotwordsKey = key;
   const wasOpen = container.querySelector("details")?.open || false;
@@ -10213,8 +9918,8 @@ function renderMeetingHotwords(state) {
       const globalWords = state.controller.getPrefs().hotwords;
       const previousWords = new Set(effectiveHotwords(globalWords, current));
       const nextWords = effectiveHotwords(globalWords, next);
-      // Removing terms must remain possible after switching to a service with a smaller limit.
-      if (nextWords.some((word) => !previousWords.has(word))) validateHotwords(nextWords, service);
+      // Removing terms must remain possible when an existing list exceeds the limit.
+      if (nextWords.some((word) => !previousWords.has(word))) validateHotwords(nextWords);
       const saved = await meetingStore.saveHotwords(state.docId, next);
       Object.assign(state.meeting, saved);
       savedChanges = true;
@@ -10233,7 +9938,7 @@ function renderMeetingHotwords(state) {
       if (savedChanges && restoreFocus && !state.destroyed) container.querySelector(".meeting-hotword__add")?.focus();
     }
   };
-  try { validateHotwords(words, service); } catch (failure) {
+  try { validateHotwords(words); } catch (failure) {
     error.textContent = failure.message;
     disclosure.open = true;
   }
@@ -10307,7 +10012,7 @@ function renderMeetingHotwords(state) {
   help.append(
     h("summary", "", "热词说明"),
     h("p", "meeting-hotwords__hint", "× 和 + 仅调整本场会议。修改用于下一段录音或会后重新识别，不改变当前实时转写与已有文字。热词帮助识别，不保证命中。"),
-    h("p", "meeting-hotwords__hint", hotwordServiceHint(service)),
+    h("p", "meeting-hotwords__hint", HOTWORD_HINT),
   );
   options.append(optionsBar, help);
   panel.append(tags, editor, options, error);
@@ -10316,9 +10021,7 @@ function renderMeetingHotwords(state) {
 function openSettings(plugin) {
   const prefs = plugin.controller.getPrefs();
   const notebooks = api.notebooks();
-  const service = plugin.transcription.service();
   const secretFields = [
-    ["apiKey", "meeting.doubao.apiKey"],
     ["secretId", "meeting.tencent.secretId"],
     ["secretKey", "meeting.tencent.secretKey"],
   ];
@@ -10362,29 +10065,8 @@ function openSettings(plugin) {
       </section>
       <section ${panel("transcription")}>
         <div class="meeting-settings__block">
-          <h3>语音转写服务</h3>
-          <p class="meeting-settings__hint">密钥仅保存在本机。转写时会将录音发送给你选择的服务。</p>
-          <label class="meeting-settings__row"><span>转写服务</span>
-            <select class="b3-select meeting-settings__select" name="service">
-              <option value="doubao"${service === "doubao" ? " selected" : ""}>豆包</option>
-              <option value="tencent"${service === "tencent" ? " selected" : ""}>腾讯云</option>
-            </select>
-          </label>
-          <div class="meeting-settings__group" data-service="doubao"${service === "doubao" ? "" : " hidden"}>
-            <label class="meeting-settings__row"><span>API Key</span>
-              <input class="b3-text-field" name="apiKey" type="password" placeholder="填写 API Key" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </label>
-            <p class="meeting-settings__hint">需开通豆包流式语音识别 2.0 和录音文件识别标准版 2.0。</p>
-          </div>
-          <div class="meeting-settings__group" data-service="tencent"${service === "tencent" ? "" : " hidden"}>
-            <label class="meeting-settings__row"><span>实时识别引擎</span>
-              <select class="b3-select meeting-settings__select" name="realtimeEngine">
-                <option value="large"${prefs.realtimeEngine !== "general" ? " selected" : ""}>大模型（更准确）</option>
-                <option value="general"${prefs.realtimeEngine === "general" ? " selected" : ""}>通用</option>
-              </select>
-            </label>
-            <details class="meeting-settings-help"><summary>识别权限与计费</summary><p class="meeting-settings__hint">大模型在腾讯云单独计费、没有免费额度，需要先开通。腾讯云实时转写不区分说话人，会后使用录音文件大模型 2.0 识别。密钥需具备 ASR 和 GetUserAppId 权限，账号信息自动获取，无需填写 AppId。</p></details>
-          </div>
+          <h3>腾讯云语音识别 · 大模型 2.0</h3>
+          <p class="meeting-settings__hint">实时和会后转写均向腾讯云发送录音并区分说话人。密钥仅保存在本机。</p>
           <div class="meeting-settings__group">
             <div class="meeting-settings__test-row">
               <button type="button" class="b3-button b3-button--outline" data-action="test-service">测试会后识别</button>
@@ -10414,13 +10096,13 @@ function openSettings(plugin) {
         <div class="meeting-settings__block">
           <h3>常用热词</h3>
           <div data-field="hotword-editor"></div>
-          <p class="meeting-settings__hint" data-field="hotword-service-hint"></p>
+          <p class="meeting-settings__hint">${HOTWORD_HINT}</p>
         </div>
       </section>
       <section ${panel("cloud")}>
         <div class="meeting-settings__block">
           <h3>腾讯云与 COS 临时录音</h3>
-          <p class="meeting-settings__hint">COS 与腾讯语音共用以下密钥，只需填写一次。两家会后识别均使用私有 COS，密钥需具备指定桶临时目录的上传、下载和删除权限。</p>
+          <p class="meeting-settings__hint">密钥需具备 ASR、GetUserAppId 和私有 COS 临时目录的上传、下载、删除权限。</p>
           <label class="meeting-settings__row"><span>SecretId</span>
             <input class="b3-text-field" name="secretId" type="password" placeholder="填写 SecretId" autocomplete="off" autocapitalize="off" spellcheck="false">
           </label>
@@ -10433,7 +10115,7 @@ function openSettings(plugin) {
           <p class="meeting-hotwords__error" role="alert" data-field="cos-error"></p>
           <p class="meeting-settings__hint">从 COS 控制台复制存储桶默认域名，桶名和地域自动识别。请使用私有桶。</p>
           <details class="meeting-settings-help"><summary>录音留存与计费</summary><p class="meeting-settings__hint">录音通过限时链接供识别服务读取，文字成功保存后删除 COS 临时录音，思源原录音保留。中断任务保留至继续处理；清理失败可重试。</p>
-          <p class="meeting-settings__hint">计费：实时识别、会后识别分别按服务商规则收费；自动补齐只提交缺口，手动识别提交整段，会再次产生识别费用。COS 存储、请求及下载流量另计。继续查询原任务或重试清理不会新建识别任务。</p></details>
+          <p class="meeting-settings__hint">计费：实时识别、会后识别分别按腾讯云规则收费；自动补齐只提交缺口，手动识别提交整段，会再次产生识别费用。COS 存储、请求及下载流量另计。继续查询原任务或重试清理不会新建识别任务。</p></details>
         </div>
       </section>
       <section ${panel("summary")}>
@@ -10488,12 +10170,11 @@ function openSettings(plugin) {
   }
   const value = (name) => element.querySelector(`[name="${name}"]`)?.value || "";
   const selectPanel = (key) => selectCategory(tabs.find((item) => item.dataset.settingsTab === key));
-  const serviceDraft = () => Object.fromEntries(["service", "apiKey", "secretId", "secretKey", "realtimeEngine", "cosEndpoint"].map((name) => [name, value(name).trim()]));
+  const serviceDraft = () => Object.fromEntries(["secretId", "secretKey", "cosEndpoint"].map((name) => [name, value(name).trim()]));
   const cloudLink = element.querySelector('[data-action="open-cloud"]');
   const refreshCloudLink = () => {
     const configured = value("cosEndpoint").trim() && value("secretId").trim() && value("secretKey").trim();
-    const name = value("service") === "tencent" ? "腾讯云密钥与会后识别 COS" : "会后识别 COS";
-    cloudLink.textContent = `${name} · ${configured ? "查看配置" : "去配置"}`;
+    cloudLink.textContent = `腾讯云密钥与会后识别 COS · ${configured ? "查看配置" : "去配置"}`;
   };
   cloudLink.onclick = () => { selectPanel("cloud"); element.querySelector('[name="secretId"]').focus(); };
   const testButton = element.querySelector('[data-action="test-service"]');
@@ -10554,18 +10235,11 @@ function openSettings(plugin) {
     }
   });
   refreshCloudLink();
-  const hotwordEditor = createHotwordEditor(prefs.hotwords, () => value("service"));
+  const hotwordEditor = createHotwordEditor(prefs.hotwords);
   element.querySelector('[data-field="hotword-editor"]').append(hotwordEditor.element);
-  element.querySelector('[data-field="hotword-service-hint"]').textContent = hotwordServiceHint(value("service"));
   element.querySelector('[data-field="opacity-value"]').textContent = `${value("opacity")}%`;
   element.querySelector('[name="opacity"]').addEventListener("input", (event) => {
     element.querySelector('[data-field="opacity-value"]').textContent = `${event.target.value}%`;
-  });
-  element.querySelector('[name="service"]').addEventListener("change", (event) => {
-    element.querySelector('[data-field="hotword-service-hint"]').textContent = hotwordServiceHint(event.target.value);
-    for (const group of element.querySelectorAll(".meeting-settings__group[data-service]")) {
-      group.hidden = group.dataset.service !== event.target.value;
-    }
   });
   element.querySelector('[data-action="open-ai"]').onclick = () => {
     try {
@@ -10635,10 +10309,8 @@ function openSettings(plugin) {
         notebookId: value("notebook"),
         mode: value("mode"),
         opacity: Number(value("opacity")) / 100,
-        transcriptionService: value("service") === "tencent" ? "tencent" : "doubao",
         cosEndpoint: value("cosEndpoint").trim(),
         realtimeTranscription: element.querySelector('[name="realtime"]').checked,
-        realtimeEngine: value("realtimeEngine") === "general" ? "general" : "large",
         autoFillGaps: element.querySelector('[name="autoFillGaps"]').checked,
       });
       showMessage("设置已保存", 3000);

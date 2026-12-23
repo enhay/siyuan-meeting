@@ -13,25 +13,17 @@ function effectiveHotwords(globalWords, meeting = {}) {
   ]).filter((word) => !excluded.has(word));
 }
 
-function validateHotwords(value, service) {
+function validateHotwords(value) {
   const words = parseHotwords(value);
-  const limit = service === "tencent" ? 128 : 5000;
-  if (words.length > limit) throw new Error(`${service === "tencent" ? "腾讯云" : "豆包"}最多支持 ${limit} 个热词，请减少后再试`);
-  const tooLong = words.find((word) => service === "tencent"
-    ? Buffer.byteLength(word, "utf8") > 30
-    : [...word].length > 30 || (word.match(/\p{Script=Han}/gu) || []).length > 10);
+  if (words.length > 128) throw new Error("腾讯云最多支持 128 个热词，请减少后再试");
+  const tooLong = words.find((word) => Buffer.byteLength(word, "utf8") > 30);
   if (tooLong) throw new Error(`热词“${tooLong}”过长，请使用简短的人名或术语（中文最多 10 字，英文最多 30 字母）`);
   return words;
 }
 
 function tencentHotwords(words) {
   // Ordinary emphasis; never opt users into forced homophone replacement.
-  return validateHotwords(words, "tencent").map((word) => `${word}|5`).join(",");
+  return validateHotwords(words).map((word) => `${word}|5`).join(",");
 }
 
-function doubaoCorpus(words) {
-  const hotwords = validateHotwords(words, "doubao").map((word) => ({ word }));
-  return hotwords.length ? { corpus: { context: JSON.stringify({ hotwords }) } } : {};
-}
-
-module.exports = { parseHotwords, effectiveHotwords, validateHotwords, tencentHotwords, doubaoCorpus };
+module.exports = { parseHotwords, effectiveHotwords, validateHotwords, tencentHotwords };

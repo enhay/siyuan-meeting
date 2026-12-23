@@ -1580,7 +1580,7 @@ function updateSegmentTask(state, recording, card, actionsHost = card) {
   button.disabled = running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed);
   button.setAttribute("aria-busy", String(running));
   const resume = host.querySelector('[data-action="resume-task"]');
-  resume.hidden = !taskPending;
+  resume.hidden = !taskPending || taskPending.retired;
   resume.disabled = running;
   if (taskPending) rootSetText(resume, taskPending.saved ? "重试清理云端录音" : taskPending.failed ? "清理失败任务" : "继续原任务");
   const discard = host.querySelector('[data-action="discard-task"]');
@@ -2207,10 +2207,11 @@ function renderTaskFeedback(state, area) {
     feedback.setAttribute("role", "alert");
     feedback.append(h("span", "", `${recordingTitle(recording.index)} · ${transcriptionTaskText(task)}`));
     const pending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
+    area.append(feedback);
+    if (pending?.retired) continue;
     const retry = h("button", "meeting-link", pending ? pending.saved ? "重试清理" : "继续原任务" : "重新识别整段");
     retry.onclick = () => pending ? void continueTranscription(state, recording) : void startTranscription(state, recording);
     feedback.append(retry);
-    area.append(feedback);
   }
   const processing = activeTasks.length > 0;
   if (processing) {
@@ -3370,13 +3371,10 @@ function hotwordTag(word, remove, global = false) {
   return tag;
 }
 
-function hotwordServiceHint(service) {
-  return service === "doubao"
-    ? "豆包实时转写只使用前 100 tokens 内的热词，超出部分由服务端截断；请保留少量关键热词，本场补充优先。会后识别最多支持 5000 个词。"
-    : "腾讯云合并后最多支持 128 个热词，单词最多 10 个汉字或 30 个英文字母。";
-}
 
-function createHotwordEditor(initial, service) {
+const HOTWORD_HINT = "腾讯云合并后最多支持 128 个热词，单词最多 10 个汉字或 30 个英文字母。";
+
+function createHotwordEditor(initial) {
   const element = h("div", "meeting-hotword-editor");
   const preview = h("div", "meeting-hotwords__tags");
   const input = h("textarea", "b3-text-field meeting-hotwords__input");
@@ -3397,7 +3395,7 @@ function createHotwordEditor(initial, service) {
     }, true)));
     if (!words.length) preview.append(h("span", "meeting-hotwords__hint", "尚未添加常用热词"));
   };
-  const read = () => validateHotwords(input.value, service());
+  const read = () => validateHotwords(input.value);
   toggle.onclick = () => {
     if (!input.hidden) {
       try { input.value = read().join("\n"); } catch (failure) { error.textContent = failure.message; return; }
@@ -3422,9 +3420,8 @@ function renderMeetingHotwords(state) {
   const container = state.hotwordsContainer;
   if (!container || !state.meeting?.isMeeting || state.hotwordsSaving) return;
   const prefs = state.controller.getPrefs();
-  const service = prefs.transcriptionService === "tencent" ? "tencent" : "doubao";
   const key = JSON.stringify([prefs.hotwords, state.meeting.hotwords, state.meeting.excludedHotwords,
-    state.meeting.useGlobalHotwords, service]);
+    state.meeting.useGlobalHotwords]);
   if (state.hotwordsKey === key) return;
   state.hotwordsKey = key;
   const wasOpen = container.querySelector("details")?.open || false;
@@ -3455,8 +3452,8 @@ function renderMeetingHotwords(state) {
       const globalWords = state.controller.getPrefs().hotwords;
       const previousWords = new Set(effectiveHotwords(globalWords, current));
       const nextWords = effectiveHotwords(globalWords, next);
-      // Removing terms must remain possible after switching to a service with a smaller limit.
-      if (nextWords.some((word) => !previousWords.has(word))) validateHotwords(nextWords, service);
+      // Removing terms must remain possible when an existing list exceeds the limit.
+      if (nextWords.some((word) => !previousWords.has(word))) validateHotwords(nextWords);
       const saved = await meetingStore.saveHotwords(state.docId, next);
       Object.assign(state.meeting, saved);
       savedChanges = true;
@@ -3475,7 +3472,7 @@ function renderMeetingHotwords(state) {
       if (savedChanges && restoreFocus && !state.destroyed) container.querySelector(".meeting-hotword__add")?.focus();
     }
   };
-  try { validateHotwords(words, service); } catch (failure) {
+  try { validateHotwords(words); } catch (failure) {
     error.textContent = failure.message;
     disclosure.open = true;
   }
@@ -3549,7 +3546,7 @@ function renderMeetingHotwords(state) {
   help.append(
     h("summary", "", "热词说明"),
     h("p", "meeting-hotwords__hint", "× 和 + 仅调整本场会议。修改用于下一段录音或会后重新识别，不改变当前实时转写与已有文字。热词帮助识别，不保证命中。"),
-    h("p", "meeting-hotwords__hint", hotwordServiceHint(service)),
+    h("p", "meeting-hotwords__hint", HOTWORD_HINT),
   );
   options.append(optionsBar, help);
   panel.append(tags, editor, options, error);
@@ -3558,9 +3555,7 @@ function renderMeetingHotwords(state) {
 function openSettings(plugin) {
   const prefs = plugin.controller.getPrefs();
   const notebooks = api.notebooks();
-  const service = plugin.transcription.service();
   const secretFields = [
-    ["apiKey", "meeting.doubao.apiKey"],
     ["secretId", "meeting.tencent.secretId"],
     ["secretKey", "meeting.tencent.secretKey"],
   ];
@@ -3604,29 +3599,8 @@ function openSettings(plugin) {
       </section>
       <section ${panel("transcription")}>
         <div class="meeting-settings__block">
-          <h3>语音转写服务</h3>
-          <p class="meeting-settings__hint">密钥仅保存在本机。转写时会将录音发送给你选择的服务。</p>
-          <label class="meeting-settings__row"><span>转写服务</span>
-            <select class="b3-select meeting-settings__select" name="service">
-              <option value="doubao"${service === "doubao" ? " selected" : ""}>豆包</option>
-              <option value="tencent"${service === "tencent" ? " selected" : ""}>腾讯云</option>
-            </select>
-          </label>
-          <div class="meeting-settings__group" data-service="doubao"${service === "doubao" ? "" : " hidden"}>
-            <label class="meeting-settings__row"><span>API Key</span>
-              <input class="b3-text-field" name="apiKey" type="password" placeholder="填写 API Key" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </label>
-            <p class="meeting-settings__hint">需开通豆包流式语音识别 2.0 和录音文件识别标准版 2.0。</p>
-          </div>
-          <div class="meeting-settings__group" data-service="tencent"${service === "tencent" ? "" : " hidden"}>
-            <label class="meeting-settings__row"><span>实时识别引擎</span>
-              <select class="b3-select meeting-settings__select" name="realtimeEngine">
-                <option value="large"${prefs.realtimeEngine !== "general" ? " selected" : ""}>大模型（更准确）</option>
-                <option value="general"${prefs.realtimeEngine === "general" ? " selected" : ""}>通用</option>
-              </select>
-            </label>
-            <details class="meeting-settings-help"><summary>识别权限与计费</summary><p class="meeting-settings__hint">大模型在腾讯云单独计费、没有免费额度，需要先开通。腾讯云实时转写不区分说话人，会后使用录音文件大模型 2.0 识别。密钥需具备 ASR 和 GetUserAppId 权限，账号信息自动获取，无需填写 AppId。</p></details>
-          </div>
+          <h3>腾讯云语音识别 · 大模型 2.0</h3>
+          <p class="meeting-settings__hint">实时和会后转写均向腾讯云发送录音并区分说话人。密钥仅保存在本机。</p>
           <div class="meeting-settings__group">
             <div class="meeting-settings__test-row">
               <button type="button" class="b3-button b3-button--outline" data-action="test-service">测试会后识别</button>
@@ -3656,13 +3630,13 @@ function openSettings(plugin) {
         <div class="meeting-settings__block">
           <h3>常用热词</h3>
           <div data-field="hotword-editor"></div>
-          <p class="meeting-settings__hint" data-field="hotword-service-hint"></p>
+          <p class="meeting-settings__hint">${HOTWORD_HINT}</p>
         </div>
       </section>
       <section ${panel("cloud")}>
         <div class="meeting-settings__block">
           <h3>腾讯云与 COS 临时录音</h3>
-          <p class="meeting-settings__hint">COS 与腾讯语音共用以下密钥，只需填写一次。两家会后识别均使用私有 COS，密钥需具备指定桶临时目录的上传、下载和删除权限。</p>
+          <p class="meeting-settings__hint">密钥需具备 ASR、GetUserAppId 和私有 COS 临时目录的上传、下载、删除权限。</p>
           <label class="meeting-settings__row"><span>SecretId</span>
             <input class="b3-text-field" name="secretId" type="password" placeholder="填写 SecretId" autocomplete="off" autocapitalize="off" spellcheck="false">
           </label>
@@ -3675,7 +3649,7 @@ function openSettings(plugin) {
           <p class="meeting-hotwords__error" role="alert" data-field="cos-error"></p>
           <p class="meeting-settings__hint">从 COS 控制台复制存储桶默认域名，桶名和地域自动识别。请使用私有桶。</p>
           <details class="meeting-settings-help"><summary>录音留存与计费</summary><p class="meeting-settings__hint">录音通过限时链接供识别服务读取，文字成功保存后删除 COS 临时录音，思源原录音保留。中断任务保留至继续处理；清理失败可重试。</p>
-          <p class="meeting-settings__hint">计费：实时识别、会后识别分别按服务商规则收费；自动补齐只提交缺口，手动识别提交整段，会再次产生识别费用。COS 存储、请求及下载流量另计。继续查询原任务或重试清理不会新建识别任务。</p></details>
+          <p class="meeting-settings__hint">计费：实时识别、会后识别分别按腾讯云规则收费；自动补齐只提交缺口，手动识别提交整段，会再次产生识别费用。COS 存储、请求及下载流量另计。继续查询原任务或重试清理不会新建识别任务。</p></details>
         </div>
       </section>
       <section ${panel("summary")}>
@@ -3730,12 +3704,11 @@ function openSettings(plugin) {
   }
   const value = (name) => element.querySelector(`[name="${name}"]`)?.value || "";
   const selectPanel = (key) => selectCategory(tabs.find((item) => item.dataset.settingsTab === key));
-  const serviceDraft = () => Object.fromEntries(["service", "apiKey", "secretId", "secretKey", "realtimeEngine", "cosEndpoint"].map((name) => [name, value(name).trim()]));
+  const serviceDraft = () => Object.fromEntries(["secretId", "secretKey", "cosEndpoint"].map((name) => [name, value(name).trim()]));
   const cloudLink = element.querySelector('[data-action="open-cloud"]');
   const refreshCloudLink = () => {
     const configured = value("cosEndpoint").trim() && value("secretId").trim() && value("secretKey").trim();
-    const name = value("service") === "tencent" ? "腾讯云密钥与会后识别 COS" : "会后识别 COS";
-    cloudLink.textContent = `${name} · ${configured ? "查看配置" : "去配置"}`;
+    cloudLink.textContent = `腾讯云密钥与会后识别 COS · ${configured ? "查看配置" : "去配置"}`;
   };
   cloudLink.onclick = () => { selectPanel("cloud"); element.querySelector('[name="secretId"]').focus(); };
   const testButton = element.querySelector('[data-action="test-service"]');
@@ -3796,18 +3769,11 @@ function openSettings(plugin) {
     }
   });
   refreshCloudLink();
-  const hotwordEditor = createHotwordEditor(prefs.hotwords, () => value("service"));
+  const hotwordEditor = createHotwordEditor(prefs.hotwords);
   element.querySelector('[data-field="hotword-editor"]').append(hotwordEditor.element);
-  element.querySelector('[data-field="hotword-service-hint"]').textContent = hotwordServiceHint(value("service"));
   element.querySelector('[data-field="opacity-value"]').textContent = `${value("opacity")}%`;
   element.querySelector('[name="opacity"]').addEventListener("input", (event) => {
     element.querySelector('[data-field="opacity-value"]').textContent = `${event.target.value}%`;
-  });
-  element.querySelector('[name="service"]').addEventListener("change", (event) => {
-    element.querySelector('[data-field="hotword-service-hint"]').textContent = hotwordServiceHint(event.target.value);
-    for (const group of element.querySelectorAll(".meeting-settings__group[data-service]")) {
-      group.hidden = group.dataset.service !== event.target.value;
-    }
   });
   element.querySelector('[data-action="open-ai"]').onclick = () => {
     try {
@@ -3877,10 +3843,8 @@ function openSettings(plugin) {
         notebookId: value("notebook"),
         mode: value("mode"),
         opacity: Number(value("opacity")) / 100,
-        transcriptionService: value("service") === "tencent" ? "tencent" : "doubao",
         cosEndpoint: value("cosEndpoint").trim(),
         realtimeTranscription: element.querySelector('[name="realtime"]').checked,
-        realtimeEngine: value("realtimeEngine") === "general" ? "general" : "large",
         autoFillGaps: element.querySelector('[name="autoFillGaps"]').checked,
       });
       showMessage("设置已保存", 3000);

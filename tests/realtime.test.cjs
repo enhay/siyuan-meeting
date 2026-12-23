@@ -10,7 +10,7 @@ test("realtime connection reports follow service acknowledgement and recovery cl
     send() {}
     close() { this.readyState = 3; }
   }
-  const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1,
+  const realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 1,
     enabled: true, configured: true, requestUrl: async () => "wss://synthetic",
     WebSocket: Socket, emit: report => reports.push(report), diagnostic: event => diagnostics.push(event) });
   t.after(() => realtime.abort());
@@ -66,13 +66,13 @@ test("a lost realtime acknowledgement becomes an audio-relative gap while pause 
       sent.push({ at: now, duration: this.endMs - start });
       if (this === sockets[0]) return; // Connection loss before the first sentence is confirmed.
       queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ code: 0,
-        result: { slice_type: 2, index: this.index++, start_time: start, end_time: this.endMs, voice_text_str: "确定句子" } }) }));
+        sentences: { sentence_list: [{ sentence_type: 1, sentence_id: this.index++, start_time: start, end_time: this.endMs, speaker_id: 0, sentence: "确定句子" }] } }) }));
     }
     close() { this.readyState = 3; }
   }
   let realtime;
   try {
-    realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1, enabled: true,
+    realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 1, enabled: true,
       configured: true, requestUrl: async () => "wss://synthetic", WebSocket: Socket,
       emit: report => reports.push(report) });
     realtime.push(new Float32Array(16000), 0);
@@ -113,12 +113,12 @@ test("cleanup after a confirmed realtime finish preserves completion", async () 
       if (typeof data !== "string") audioPackets.push(Buffer.from(data));
       const result = typeof data === "string"
         ? { code: 0, final: 1 }
-        : { code: 0, result: { slice_type: 2, index: 0, start_time: 0, end_time: 200, voice_text_str: "确认内容" } };
+        : { code: 0, sentences: { sentence_list: [{ sentence_type: 1, sentence_id: 0, start_time: 0, end_time: 200, speaker_id: 0, sentence: "确认内容" }] } };
       queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(result) }));
     }
     close() { this.readyState = 3; }
   }
-  const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 2,
+  const realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 2,
     enabled: true, configured: true, requestUrl: async () => "wss://synthetic",
     WebSocket: Socket, emit: report => reports.push(report) });
   const samples = Float32Array.from({ length: 3200 * 2 }, (_, index) => index % 2 ? -0.2 : 0.6);
@@ -141,65 +141,48 @@ test("text still being recognised reaches captions but never the persisted trans
     }
     send(data) {
       const results = typeof data === "string" ? [{ code: 0, final: 1 }] : [
-        { code: 0, result: { slice_type: 1, index: 0, start_time: 0, end_time: 100, voice_text_str: "预算" } },
-        { code: 0, result: { slice_type: 2, index: 0, start_time: 0, end_time: 200, voice_text_str: "预算已确认" } },
+        { code: 0, sentences: { sentence_list: [{ sentence_type: 0, sentence_id: 0, start_time: 0, end_time: 100, speaker_id: -1, sentence: "预算" }] } },
+        { code: 0, sentences: { sentence_list: [{ sentence_type: 1, sentence_id: 0, start_time: 0, end_time: 200, speaker_id: 0, sentence: "预算已确认" }] } },
       ];
       for (const result of results) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(result) }));
     }
     close() { this.readyState = 3; }
   }
-  const realtime = new RealtimeTranscriber({ service: "tencent", sampleRate: 16000, channels: 1, enabled: true, configured: true,
+  const realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 1, enabled: true, configured: true,
     requestUrl: async () => "wss://synthetic", WebSocket: Socket,
     emit: report => reports.push(report), caption: caption => captions.push(caption) });
   realtime.push(new Float32Array(3200), 0);
   await realtime.finish();
+  assert.deepEqual(captions.map(caption => caption.label), ["", "说话人 1"]);
   assert.deepEqual(reports.flatMap(report => report.segments).map(segment => segment.text), ["预算已确认"]);
   assert.deepEqual(captions.map(caption => [caption.text, caption.final]), [["预算", false], ["预算已确认", true]]);
 });
 
-test("doubao frames become audio-relative sentences with speakers even when the service omits a zero start time", async () => {
-  const zlib = require("node:zlib");
-  const reply = (flags, sequence, payload) => {
-    const body = zlib.gzipSync(JSON.stringify(payload));
-    const head = Buffer.alloc(sequence === null ? 8 : 12);
-    head.set([0x11, 0x90 | flags, 0x11, 0]);
-    if (sequence !== null) head.writeInt32BE(sequence, 4);
-    head.writeUInt32BE(body.length, head.length - 4);
-    const frame = Buffer.concat([head, body]);
-    return frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.length);
-  };
-  const reports = [], captions = [];
-  let sentRequest;
+test("V2 speaker updates amend buffered sentences without duplicating a repeated batch", async () => {
+  const reports = [];
   class Socket {
     constructor() {
       this.readyState = 1;
       this.bufferedAmount = 0;
-      queueMicrotask(() => this.onopen?.());
+      this.receive({});
     }
-    send(frame) {
-      const type = frame[1] >> 4, flags = frame[1] & 15;
-      if (type === 1) sentRequest = JSON.parse(zlib.gunzipSync(frame.subarray(8)).toString());
-      // Shapes observed from the live service on 2026-10-26.
-      const replies = type === 1 ? [reply(0, null, { result: { text: "" } })]
-        : flags === 2 ? [reply(3, 3, { audio_info: { duration: 200 }, result: { text: "" } })]
-          : [reply(1, 1, { result: { utterances: [{ definite: false, end_time: 100, text: "预算" }] } }),
-            reply(1, 2, { result: { utterances: [{ definite: true, end_time: 180, text: "预算已确认。", additions: { speaker_id: "1" } }] } })];
-      for (const data of replies) queueMicrotask(() => this.onmessage?.({ data }));
+    receive(data) {
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ code: 0, ...data }) }));
+    }
+    send(data) {
+      if (typeof data === "string") return this.receive({ final: 1 });
+      const first = { sentence_id: 0, start_time: 0, end_time: 100, sentence_type: 1, speaker_id: -1, sentence: "确认" };
+      this.receive({ sentences: { sentence_list: [first] } });
+      this.receive({ sentences: { sentence_list: [{ ...first, speaker_id: 2 },
+        { sentence_id: 1, start_time: 100, end_time: 200, sentence_type: 1, speaker_id: 0, sentence: "收到" }] } });
     }
     close() { this.readyState = 3; }
   }
-  const realtime = new RealtimeTranscriber({ service: "doubao", sampleRate: 16000, channels: 1, enabled: true,
-    ...require("../src/hotwords").doubaoCorpus(["星河"]),
-    configured: true, requestUrl: async () => "wss://synthetic", WebSocket: Socket,
-    emit: report => reports.push(report), caption: caption => captions.push(caption) });
-  realtime.push(new Float32Array(3200), 500);
+  const realtime = new RealtimeTranscriber({ sampleRate: 16000, channels: 1, enabled: true, configured: true,
+    requestUrl: async () => "wss://synthetic", WebSocket: Socket, emit: report => reports.push(report) });
+  realtime.push(new Float32Array(3200), 0);
   await realtime.finish();
-  assert.deepEqual(reports.flatMap(report => report.segments).map(({ startMs, endMs, speakerLabel, text }) => ({ startMs, endMs, speakerLabel, text })),
-    [{ startMs: 500, endMs: 680, speakerLabel: "说话人 2", text: "预算已确认。" }]);
-  assert.deepEqual(captions.map(caption => [caption.text, caption.final]), [["预算", false], ["预算已确认。", true]]);
-  assert.equal(reports.at(-1).status, "done");
-  assert.deepEqual(JSON.parse(sentRequest.request.corpus.context).hotwords, [{ word: "星河" }]);
-  assert.deepEqual(reports.at(-1).gaps, []);
+  assert.deepEqual(reports.flatMap(report => report.segments).map(row => [row.startMs, row.endMs, row.speaker]), [[0, 100, 2], [100, 200, 0]]);
 });
 
 test("timer jitter does not drift into buffer-overflow reconnect loops, and post-outage reconnect starts with fresh headroom", async () => {
@@ -226,7 +209,7 @@ test("timer jitter does not drift into buffer-overflow reconnect loops, and post
       this.endMs += data.byteLength / 32;
       queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
         code: 0,
-        result: { slice_type: 2, index: this.index++, start_time: start, end_time: this.endMs, voice_text_str: "持续说话" },
+        sentences: { sentence_list: [{ sentence_type: 1, sentence_id: this.index++, start_time: start, end_time: this.endMs, speaker_id: 0, sentence: "持续说话" }] },
       }) }));
     }
     close() { this.readyState = 3; }
@@ -234,7 +217,7 @@ test("timer jitter does not drift into buffer-overflow reconnect loops, and post
   let realtime;
   try {
     realtime = new RealtimeTranscriber({
-      service: "tencent", sampleRate: 16000, channels: 1, enabled: true, configured: true,
+      sampleRate: 16000, channels: 1, enabled: true, configured: true,
       requestUrl: async () => "wss://synthetic", WebSocket: Socket,
       emit: (report) => reports.push(report), diagnostic: (event) => diagnostics.push(event),
     });

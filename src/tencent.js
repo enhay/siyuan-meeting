@@ -27,27 +27,24 @@ function signature(secretKey, source) {
   return crypto.createHmac("sha1", secretKey).update(source).digest("base64");
 }
 
-// Realtime engines selectable in the meeting settings; the large model is
-// billed separately and has no free quota.
-const REALTIME_ENGINES = { large: "16k_zh_en", general: "16k_zh" };
-
-// https://cloud.tencent.com/document/product/1093/48982
+// https://cloud.tencent.com/document/product/1093/131127
 // `now` is a Unix timestamp in seconds. Only the main window calls this function.
-function signRealtimeUrl(config, { voiceId = crypto.randomUUID(), sampleRate = 16000, engine = "large", hotwords = [],
+function signRealtimeUrl(config, { voiceId = crypto.randomUUID(), sampleRate = 16000, hotwords = [],
   now = Math.floor(Date.now() / 1000) } = {}) {
   requireConfig(config);
   if (!/^\d+$/.test(String(config.appId || ""))) throw new Error("腾讯云账号信息尚未取得");
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(voiceId) || !Number.isSafeInteger(now) || now < 0 ||
-      Number(sampleRate) !== 16000 || !Object.hasOwn(REALTIME_ENGINES, engine)) {
+      Number(sampleRate) !== 16000) {
     throw new Error("无法开始实时转写，请重新开始录音后再试");
   }
   const params = {
-    engine_model_type: REALTIME_ENGINES[engine],
+    engine_model_type: "16k_zh_en_meeting_speaker",
     expired: now + 3600,
     max_speak_time: 20000,
     needvad: 1,
     nonce: crypto.randomInt(1, 1000000000),
     secretid: config.secretId,
+    speaker_diarization: 1,
     timestamp: now,
     vad_silence_time: 600,
     voice_format: 1,
@@ -89,11 +86,11 @@ async function getAppId(config) {
   return String(result.AppId);
 }
 
-async function submit(config, url, requestId, signal, hotwords = []) {
+async function submit(config, url, signal, hotwords = []) {
   requireConfig(config);
   const hotwordList = tencentHotwords(hotwords);
   const result = await cloud.tcCall(config, "asr", "2019-06-14", "CreateRecTask", {
-    EngineModelType: "16k_zh_en_2.0", ChannelNum: 1, ResTextFormat: 1,
+    EngineModelType: "16k_zh_en_meeting", ChannelNum: 1, ResTextFormat: 1,
     SourceType: 0, Url: url, SpeakerDiarization: 1,
     ...(hotwordList ? { HotwordList: hotwordList } : {}),
   }, signal);

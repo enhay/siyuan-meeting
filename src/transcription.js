@@ -9,12 +9,17 @@ const { EventEmitter } = require("node:events");
 const api = require("./siyuan-api");
 const meetingStore = require("./meeting-store");
 const tencent = require("./tencent");
-const doubao = require("./doubao");
 const { effectiveHotwords, validateHotwords } = require("./hotwords");
-
-const CLIENTS = { doubao, tencent };
 const { wavParts } = require("./wav");
 const { mergeGaps } = require("../capture/realtime.cjs");
+
+const MAX_FILE_BYTES = 1000000000;
+
+// Completed results can still be saved locally. Never send another provider's tasks to Tencent.
+function isRetired(job) {
+  return job.service !== "tencent" && !job.saved && !job.failed &&
+    (job.phase === "preparing" || job.parts.some((part) => part.stage !== "done"));
+}
 
 function secret(plugin, name) {
   return plugin.getSecret?.(name) || globalThis.window?.siyuan?.config?.secrets?.items?.find((item) => item?.name === name)?.value || "";
@@ -55,40 +60,31 @@ class TranscriptionManager {
 
   isRunning(recordingId) { return this.jobs.has(recordingId); }
 
-  // One service serves both realtime and post-meeting transcription.
-  service() {
-    return this.plugin.controller.getPrefs().transcriptionService === "tencent" ? "tencent" : "doubao";
-  }
-
-  config(service = this.service()) {
-    if (service === "doubao") return { service, apiKey: secret(this.plugin, "meeting.doubao.apiKey") };
+  config() {
     return {
-      service,
       secretId: secret(this.plugin, "meeting.tencent.secretId"),
       secretKey: secret(this.plugin, "meeting.tencent.secretKey"),
     };
   }
 
-  isConfigured(service = this.service()) {
-    return CLIENTS[service].isConfigured(this.config(service));
+  isConfigured() {
+    return tencent.isConfigured(this.config());
   }
 
   cosConfig() {
     const prefs = this.plugin.controller.getPrefs();
-    return { ...this.config("tencent"), ...cloud.parseCosEndpoint(prefs.cosEndpoint) };
+    return { ...this.config(), ...cloud.parseCosEndpoint(prefs.cosEndpoint) };
   }
 
   isFileConfigured() {
-    try { return this.isConfigured() && tencent.isConfigured(this.cosConfig()); }
+    try { return tencent.isConfigured(this.cosConfig()); }
     catch { return false; }
   }
 
-  async testConnection({ service, apiKey, secretId, secretKey, cosEndpoint }, cancelSignal) {
-    const client = Object.hasOwn(CLIENTS, service) && CLIENTS[service];
-    const config = service === "tencent" ? { secretId, secretKey } : { apiKey };
-    if (!client || !client.isConfigured(config)) throw cloud.failure("请填写所选转写服务的密钥");
-    const cos = { secretId, secretKey, ...cloud.parseCosEndpoint(cosEndpoint) };
-    if (!tencent.isConfigured(cos)) throw cloud.failure("请填写 COS 的 SecretId 和 SecretKey");
+  async testConnection({ secretId, secretKey, cosEndpoint }, cancelSignal) {
+    const config = { secretId, secretKey };
+    if (!tencent.isConfigured(config)) throw cloud.failure("请填写腾讯云 SecretId 和 SecretKey");
+    const cos = { ...config, ...cloud.parseCosEndpoint(cosEndpoint) };
     const file = path.join(window.siyuan.config.system.dataDir, "plugins", this.plugin.name, "capture", "connection-test.wav");
     if (!fs.existsSync(file)) throw cloud.failure("插件缺少测试录音，请检查安装文件");
     const id = crypto.randomUUID();
@@ -101,8 +97,8 @@ class TranscriptionManager {
     let problem;
     try {
       await cloud.upload(cos, key, file, signal);
-      const task = await client.submit(config, cloud.downloadUrl(cos, key), id, signal);
-      while (await client.query(config, task, signal) === null) await delay(2000, undefined, { signal });
+      const task = await tencent.submit(config, cloud.downloadUrl(cos, key), signal);
+      while (await tencent.query(config, task, signal) === null) await delay(2000, undefined, { signal });
     } catch (error) {
       problem = timeout.aborted ? "测试超时，尚未确认会后识别结果" : signal.aborted ? "测试已停止" : error.message;
     } finally {
@@ -116,7 +112,7 @@ class TranscriptionManager {
   }
 
   async realtimeConfig() {
-    const config = this.config("tencent");
+    const config = this.config();
     const key = crypto.createHash("sha256").update(`${config.secretId}:${config.secretKey}`).digest("hex");
     if (!this.appIds.has(key)) {
       const promise = tencent.getAppId(config).catch((error) => { this.appIds.delete(key); throw error; });
@@ -135,7 +131,7 @@ class TranscriptionManager {
     try {
       const job = JSON.parse(fs.readFileSync(file, "utf8"));
       if (job.meetingId !== meetingId || job.recordingId !== recordingId ||
-          !Object.hasOwn(CLIENTS, job.service) || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
+          !["tencent", "doubao"].includes(job.service) || !/^[a-f0-9-]{36}$/.test(job.id) || !Array.isArray(job.parts) ||
           job.parts.some((part, index) => !["wav", "mp3", "m4a"].includes(part.format || "wav") ||
             part.key !== `siyuan-meeting/${job.id}/${index}.${part.format || "wav"}`)) throw new Error("invalid job");
       return job;
@@ -155,11 +151,14 @@ class TranscriptionManager {
 
   pendingFor(meetingId, recordingId) {
     const job = this.readJob(meetingId, recordingId);
-    return job ? { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase, canDiscard: job.failed || job.parts.every((part) => part.stage === "done") } : null;
+    if (!job) return null;
+    const retired = isRetired(job);
+    return { saved: Boolean(job.saved), failed: Boolean(job.failed), phase: job.phase, retired,
+      canDiscard: retired || job.failed || job.parts.every((part) => part.stage === "done") };
   }
 
   async cleanup(job, signal) {
-    const config = { ...this.config("tencent"), bucket: job.bucket, region: job.region };
+    const config = { ...this.config(), bucket: job.bucket, region: job.region };
     for (const part of job.parts) {
       if (!part.deleted && part.stage !== "prepared") {
         await cloud.remove(config, part.key, signal);
@@ -207,6 +206,10 @@ class TranscriptionManager {
     if (this.closing || this.jobs.has(recording.recordingId)) return;
     if (!recording.assetPath) throw new Error("录音保存完成后才能转写");
     let job = this.readJob(meeting.id, recording.recordingId);
+    if (job && isRetired(job)) {
+      this.notify(meeting, recording.recordingId, "incomplete", "原转写服务已停用，请放弃未完成的任务后重新识别");
+      return;
+    }
     if (!resume && job && !job.failed && !job.saved) throw new Error("这段录音还有未完成任务，请先继续原任务，避免重复识别");
     const controller = new AbortController();
     const { signal } = controller;
@@ -240,8 +243,7 @@ class TranscriptionManager {
         if (queryOnly) return;
         if (!this.isFileConfigured()) throw cloud.failure("请先在插件设置中配置转写服务和腾讯云 COS");
         const currentMeeting = await meetingStore.getMeeting(meeting.id);
-        const service = this.service();
-        const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting), service);
+        const hotwords = validateHotwords(effectiveHotwords(this.plugin.controller.getPrefs().hotwords, currentMeeting));
         const absolute = await api.resolveAssetPath(recording.assetPath);
         if (!absolute) throw cloud.failure("录音尚未同步到本机，请同步后重试");
         const ranges = gapsOnly ? mergeGaps((recording.gaps || []).map((gap) => ({ ...gap, channel: 0 }))) : [{}];
@@ -251,7 +253,7 @@ class TranscriptionManager {
         }
         const cos = this.cosConfig();
         job = { id: crypto.randomUUID(), meetingId: meeting.id, recordingId: recording.recordingId,
-          service, bucket: cos.bucket, region: cos.region, createdAt: Date.now(),
+          service: "tencent", bucket: cos.bucket, region: cos.region, createdAt: Date.now(),
           hotwords,
           fingerprint: expectedFingerprint ?? await meetingStore.transcriptFingerprint(meeting, recording.recordingId),
           gapsOnly, phase: "preparing", parts: [] };
@@ -262,25 +264,24 @@ class TranscriptionManager {
           if (!["wav", "mp3", "m4a"].includes(format) ||
               path.extname(absolute).toLowerCase() !== `.${format}`) throw cloud.failure("导入录音的格式信息无效，请重新导入原文件");
           if (gapsOnly) throw cloud.failure("导入的录音请使用整段转写");
-          const maxBytes = job.service === "doubao" ? 512000000 - 1 : 1000000000;
           const stat = await fs.promises.stat(absolute);
           if (!stat.isFile() || !stat.size || !Number.isFinite(recording.seconds) || recording.seconds <= 0) {
             throw cloud.failure("导入录音不完整，请检查附件后重新导入");
           }
-          if (stat.size > maxBytes || recording.seconds >= 5 * 3600) {
-            throw cloud.failure("这份导入录音超过所选服务的文件大小或 5 小时时长限制，请分割后导入；原附件已保留");
+          if (stat.size > MAX_FILE_BYTES || recording.seconds >= 5 * 3600) {
+            throw cloud.failure("这份导入录音超过腾讯云 1 GB 文件大小或 5 小时时长限制，请分割后导入；原附件已保留");
           }
           const name = `original.${format}`;
           await fs.promises.copyFile(absolute, path.join(dir, name));
           signal.throwIfAborted();
           job.parts.push({ name, format, original: true, startMs: 0, endMs: recording.seconds * 1000,
-            key: `siyuan-meeting/${job.id}/0.${format}`, stage: "prepared", requestId: crypto.randomUUID() });
+            key: `siyuan-meeting/${job.id}/0.${format}`, stage: "prepared" });
         } else {
           for (const [index, range] of ranges.entries()) {
             for await (const part of wavParts(absolute, { ...range, signal, directory: dir, prefix: `range-${index}`,
-              maxBytes: job.service === "doubao" ? 512000000 - 1 : 1000000000 })) {
+              maxBytes: MAX_FILE_BYTES })) {
               job.parts.push({ name: path.basename(part.file), startMs: part.startMs, endMs: part.endMs,
-                key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared", requestId: crypto.randomUUID() });
+                key: `siyuan-meeting/${job.id}/${job.parts.length}.wav`, stage: "prepared" });
             }
           }
         }
@@ -298,19 +299,13 @@ class TranscriptionManager {
         job.phase = "ready";
         this.saveJob(job);
       }
-      const config = this.config(job.service);
-      const cos = { ...this.config("tencent"), bucket: job.bucket, region: job.region };
+      const config = this.config();
+      const cos = { ...config, bucket: job.bucket, region: job.region };
       await this.setState(meeting, recording.recordingId, "processing", "", {}, { publish: false });
       publish("preparing", { partCount: job.parts.length, completedParts: job.parts.filter((part) => part.stage === "done").length });
       for (const part of job.parts) {
         if (part.stage === "done") continue;
         signal.throwIfAborted();
-        if (job.service === "doubao" && part.stage === "submitting" && !part.taskId) {
-          await doubao.query(config, part.requestId, signal);
-          part.taskId = part.requestId;
-          part.stage = "submitted";
-          this.saveJob(job);
-        }
         if (part.stage === "submitting" && !part.taskId) {
           // A lost submit response cannot prove whether a billable task exists.
           if (Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
@@ -332,7 +327,7 @@ class TranscriptionManager {
           this.saveJob(job);
           publish("submitting");
           try {
-            part.taskId = await CLIENTS[job.service].submit(config, cloud.downloadUrl(cos, part.key), part.requestId, signal, job.hotwords, part.original ? { format: part.format } : undefined);
+            part.taskId = await tencent.submit(config, cloud.downloadUrl(cos, part.key), signal, job.hotwords);
           } catch (error) {
             if (error.rejected) { part.stage = "rejected"; job.failed = true; this.saveJob(job); }
             throw error;
@@ -344,13 +339,13 @@ class TranscriptionManager {
         publish("recognizing");
         while (true) {
           signal.throwIfAborted();
-          if (job.service === "tencent" && Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
+          if (Date.now() - part.submittedAt >= 24 * 3600 * 1000) {
             job.failed = true;
             this.saveJob(job);
             throw cloud.failure("云端任务已超过查询有效期，请重新识别整段");
           }
           let segments;
-          try { segments = await CLIENTS[job.service].query(config, part.taskId, signal); }
+          try { segments = await tencent.query(config, part.taskId, signal); }
           catch (error) {
             if (error.terminal) { job.failed = true; this.saveJob(job); }
             throw error;
@@ -410,8 +405,7 @@ class TranscriptionManager {
     if (this.isRunning(recording.recordingId)) return;
     const job = this.readJob(meeting.id, recording.recordingId);
     if (!job) return;
-    // Only completed recognition can be discarded without cutting off a provider download.
-    if (!job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
+    if (!isRetired(job) && !job.parts.every((part) => part.stage === "done") && !job.failed) throw new Error("原任务尚未结束，请先继续原任务");
     await this.cleanup(job);
     await this.setState(meeting, recording.recordingId, job.saved ? "done" : "incomplete", "");
   }
