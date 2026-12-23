@@ -77,3 +77,8 @@ test("block ids and archived asset paths are validated before use", () => {
   }
   assert.equal(isAssetPath("assets/meeting.exe"), false);
 });
+
+test("split playback bars retain the relative level between microphone and computer audio", () => {
+  assert.deepEqual(waveformBars([[0.1, 0.2], [0.8, 0], [0, 0.4]], 3, true),
+    [[0.125, 0.25], [1, 0], [0, 0.5]]);
+});

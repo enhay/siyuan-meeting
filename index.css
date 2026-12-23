@@ -511,7 +511,7 @@
   padding: 12px 16px 32px;
 }
 .meeting-view > * { max-width: 960px; margin-left: auto; margin-right: auto; }
-.meeting-view--transcript { display: flex; flex-direction: column; padding-bottom: 0; }
+.meeting-view--transcript { position: relative; display: flex; flex-direction: column; padding-bottom: 0; }
 .meeting-view--transcript > * { width: 100%; box-sizing: border-box; }
 .meeting-audio-section { flex: none; }
 .meeting-transcript-tools {
@@ -548,9 +548,21 @@
 .meeting-transcript-native-editor .protyle { height: 100%; }
 .meeting-transcript-text mark { background: var(--b3-card-warning-background); color: var(--b3-card-warning-color); border-radius: 2px; padding: 0 1px; }
 .meeting-transcript-text mark[data-search-current="true"] { outline: 2px solid var(--b3-theme-primary); outline-offset: 1px; }
-.meeting-transcript-row[data-playback-current="true"] {
+.meeting-page.is-audio-drop { outline: 2px dashed var(--b3-theme-primary); outline-offset: -4px; }
+.meeting-view--transcript > .meeting-return {
+  position: absolute;
+  bottom: 8px;
+  right: 32px;
+  width: auto;
+  background: var(--b3-theme-background);
+  color: var(--b3-theme-primary);
+  border: 1px solid var(--meeting-border);
+  border-radius: 20px;
+  box-shadow: var(--b3-point-shadow);
+}
+.meeting-transcript-text[data-playback-current="true"] {
   background: var(--b3-card-info-background);
-  box-shadow: inset 3px 0 var(--b3-card-info-color);
+  color: var(--b3-card-info-color);
 }
 .meeting-search:focus-within { border-color: var(--b3-theme-primary); }
 .meeting-transcript-section { padding-top: 2px; }
@@ -961,14 +973,9 @@ button.meeting-segment__select:hover { background: var(--meeting-hover); }
 }
 .meeting-transcript-speaker:enabled:hover { background: var(--meeting-faint); text-decoration: underline; }
 .meeting-transcript-speaker:disabled { cursor: default; }
-.meeting-transcript-speaker.speaker-0 { color: var(--b3-card-error-color); }
-.meeting-transcript-speaker.speaker-1 { color: var(--b3-card-info-color); }
-.meeting-transcript-speaker.speaker-2 { color: var(--b3-card-success-color); }
-.meeting-transcript-speaker.speaker-3 { color: var(--b3-card-warning-color); }
-.meeting-transcript-speaker.speaker-4 { color: var(--b3-theme-primary); }
-.meeting-transcript-speaker.speaker-5 { color: var(--b3-theme-on-background); }
-.meeting-transcript-text {
-  display: block;
+.meeting-transcript-speaker { color: oklch(48% 0.14 var(--speaker-hue)); }
+[data-theme-mode="dark"] .meeting-transcript-speaker { color: oklch(78% 0.13 var(--speaker-hue)); }
+.meeting-transcript-paragraph {
   font-size: 14px;
   line-height: 1.72;
   color: var(--b3-theme-on-background);
@@ -1141,6 +1148,21 @@ button.meeting-segment__select:hover { background: var(--meeting-hover); }
 .meeting-all-page { background: var(--b3-theme-background); }
 .meeting-all-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 18px 20px 40px; }
 .meeting-all-list { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+.meeting-day {
+  margin: 8px 0 0;
+  padding: 4px 0;
+  font-size: 13px;
+  color: var(--meeting-muted);
+}
+.meeting-excerpt {
+  grid-column: 1 / -1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  color: var(--meeting-muted);
+}
+.meeting-excerpt mark { background: var(--b3-card-warning-background); color: var(--b3-card-warning-color); }
 .meeting-all-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

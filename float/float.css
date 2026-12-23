@@ -35,14 +35,33 @@ body.is-hovered .envelope {
   top: 24px;
   padding: 0 12px;
   mask-image: linear-gradient(to bottom, transparent, black 6px);
-  flex-direction: column;
-  justify-content: flex-end;
-  overflow: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
   font-size: 13px;
   line-height: 20px;
 }
-body.has-captions .captions { display: flex; }
-.caption { margin: 0; flex: 0 0 auto; overflow-wrap: anywhere; }
+body.has-captions .captions { display: block; }
+.caption { margin: 0; overflow-wrap: anywhere; }
+#caption-notice[hidden] { display: none; }
+.envelope:has(#caption-latest:not([hidden])) .hover-handle { width: calc(100% - 80px); }
+#caption-latest {
+  position: absolute;
+  top: 3px;
+  right: 12px;
+  border: 0;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: var(--bar-control-fill);
+  color: var(--bar-accent);
+  font-size: 11px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+body.opens-below .surface { top: 0; bottom: auto; }
+body.opens-below .captions { top: auto; bottom: 24px; }
+body.opens-below .hover-handle { position: absolute; bottom: 0; transform: rotate(180deg); }
+body.opens-below #caption-latest { top: auto; bottom: 3px; }
 .caption.is-notice { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .caption.is-pending { opacity: 0.6; }
 .caption-toggle[aria-pressed="true"] { background: var(--bar-control-fill); }

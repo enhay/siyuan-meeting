@@ -18,7 +18,7 @@ const FLOAT_WIDTH = 220;
 const FLOAT_HEIGHT = 46; // 38px controls and 4px insets.
 const FLOAT_HANDLE_HEIGHT = 21;
 const FLOAT_FAILURE_WIDTH = 244;
-// The captions toggle adds one 30-wide control; open captions add two lines above.
+// The captions toggle adds one 30-wide control; open captions add two lines.
 const FLOAT_CAPTION_CONTROL_WIDTH = 30;
 const FLOAT_CAPTION_WIDTH = 360;
 const FLOAT_CAPTION_HEIGHT = 54;
@@ -630,6 +630,29 @@ class MeetingController {
     return this.devices.slice();
   }
 
+  async previewDevices({ online, deviceId }, signal, onLevels) {
+    const capture = await this.ensureCapture();
+    if (signal.aborted) return;
+    if (this.isBusy()) throw new Error("已有会议在录音");
+    const id = crypto.randomUUID();
+    const stop = () => {
+      if (!capture.isDestroyed()) {
+        void capture.webContents.executeJavaScript(`window.meetingStopPreview(${JSON.stringify(id)})`);
+      }
+    };
+    signal.addEventListener("abort", stop);
+    this.events.on("preview:" + id, onLevels);
+    try {
+      const message = await capture.webContents.executeJavaScript(
+        `window.meetingPreview(${JSON.stringify({ id, online, deviceId })})`, true,
+      );
+      if (message) throw new Error(message);
+    } finally {
+      signal.removeEventListener("abort", stop);
+      this.events.off("preview:" + id, onLevels);
+    }
+  }
+
   async ensureCapture() {
     if (this.capture && !this.capture.isDestroyed()) {
       if (this.captureReady) await this.captureReady;
@@ -718,9 +741,8 @@ class MeetingController {
         if (!sources.length) throw new Error("没有可采集的屏幕");
         callback({ video: sources[0], audio: "loopback" });
       } catch {
-        this.onCaptureError(new Error(process.platform === "darwin"
-          ? "无法获取电脑声音，请在 macOS 系统设置的隐私与安全性中检查思源的屏幕与系统音频录制权限后重试。"
-          : "无法获取电脑声音，请检查系统录制权限后重试。"));
+        // The requesting stream reports the failure. A failed sound check
+        // must never put the meeting recorder into an error state.
         callback({});
       }
     });
@@ -807,6 +829,10 @@ class MeetingController {
     if (message.type === "ready") {
       this.resolveCaptureReady?.();
       this.resolveCaptureReady = null;
+      return;
+    }
+    if (message.type === "preview") {
+      this.events.emit("preview:" + message.id, message.levels);
       return;
     }
     if (message.type === "realtime-caption") {
@@ -1300,6 +1326,8 @@ class MeetingController {
       },
     });
     this.floatWin = win;
+    this.floatBelow = false;
+    this.floatOffset = 0;
     this.floatThemeObserver = new MutationObserver(() => this.updateFloat(this.snapshot()));
     this.floatThemeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme-mode"] });
     win.setAlwaysOnTop(true, "floating");
@@ -1387,7 +1415,7 @@ class MeetingController {
     return { available, visible: available && this.prefs.floatCaptions !== false };
   }
 
-  // Captions open and close around the bar's bottom edge and horizontal centre.
+  // Keep controls under the pointer, even when the wider captions meet a screen edge.
   resizeFloat({ available, visible }, saveFailed) {
     const win = this.floatWin;
     const width = saveFailed ? FLOAT_FAILURE_WIDTH : visible ? FLOAT_CAPTION_WIDTH : FLOAT_WIDTH + (available ? FLOAT_CAPTION_CONTROL_WIDTH : 0);
@@ -1395,8 +1423,13 @@ class MeetingController {
     const bounds = win.getBounds();
     if (bounds.width === width && bounds.height === height) return;
     const work = remote.screen.getDisplayMatching(bounds).workArea;
-    const x = clamp(Math.round(bounds.x + (bounds.width - width) / 2), work.x, work.x + work.width - width);
-    const y = clamp(bounds.y + bounds.height - height, work.y, work.y + work.height - height);
+    const center = bounds.x + bounds.width / 2 + this.floatOffset;
+    const top = this.floatBelow ? bounds.y : bounds.y + bounds.height - FLOAT_HEIGHT;
+    const extra = height - FLOAT_HEIGHT;
+    this.floatBelow = top - work.y < extra;
+    const y = clamp(this.floatBelow ? top : top - extra, work.y, work.y + work.height - height);
+    const x = clamp(Math.round(center - width / 2), work.x, work.x + work.width - width);
+    this.floatOffset = visible ? center - x - width / 2 : 0;
     win.setBounds({ x, y, width, height });
   }
 
@@ -1414,6 +1447,9 @@ class MeetingController {
       saveFailed: snapshot.saveFailed,
       dark: this.isDark(),
       opacity: this.prefs.opacity,
+      recordingId: snapshot.recordingId,
+      below: this.floatBelow,
+      controlOffset: this.floatOffset,
       captions: { ...captions, online: snapshot.online, notice: snapshot.realtimeNotice || "" },
     });
   }
@@ -1422,7 +1458,7 @@ class MeetingController {
     if (!message) return;
     if (message.type === "hover") {
       this.floatHovered = message.hovered === true && this.floatShouldShow;
-      if (this.floatWin && !this.floatWin.isDestroyed()) this.resizeFloat(this.floatCaptions(this.state), this.state.saveFailed);
+      this.updateFloat(this.snapshot());
     } else if (message.type === "hide") {
       this.hideFloat();
     } else if (message.type === "open") {

@@ -152,17 +152,21 @@ const PHASE_LABELS = {
   error: "需要处理",
 };
 
-function waveformBars(points, count) {
+function waveformBars(points, count, split = false) {
+  let maximum = 0;
   const bars = Array.from({ length: count }, (_, index) => {
-    if (!points.length) return 0;
     const start = Math.floor(index * points.length / count);
     const end = Math.max(start + 1, Math.floor((index + 1) * points.length / count));
-    let peak = 0;
-    for (let i = start; i < end; i++) peak = Math.max(peak, Number(points[i]?.[0]) || 0, Number(points[i]?.[1]) || 0);
-    return peak;
+    let mic = 0, system = 0;
+    for (let i = start; i < end; i++) {
+      mic = Math.max(mic, Number(points[i]?.[0]) || 0);
+      system = Math.max(system, Number(points[i]?.[1]) || 0);
+    }
+    maximum = Math.max(maximum, mic, system);
+    return split ? [mic, system] : Math.max(mic, system);
   });
-  const maximum = Math.max(0, ...bars);
-  return bars.map((value) => maximum ? value / maximum : 0);
+  if (!maximum) return bars;
+  return split ? bars.map(([a, b]) => [a / maximum, b / maximum]) : bars.map((value) => value / maximum);
 }
 
 function phaseLabel(phase) {

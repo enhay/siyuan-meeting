@@ -2,7 +2,7 @@ const {AlwaveCanvasRenderer, createSpectrumAnalyzer} = require("./vendor/alwave"
 // A media element can only be attached to one Web Audio source during its lifetime.
 function playbackMeter(audio, onReady) {
     const win = audio.ownerDocument.defaultView;
-    let context, meter, disposed = false;
+    let context, meter, mix, centered = false, disposed = false;
     async function start() {
         if (disposed || !win.AudioContext) return;
         try {
@@ -12,7 +12,12 @@ function playbackMeter(audio, onReady) {
             const next = context.createAnalyser();
             next.fftSize = 2048;
             next.connect(context.destination);
-            context.createMediaElementSource(audio).connect(next);
+            mix = context.createGain();
+            mix.channelCount = 1;
+            mix.channelInterpretation = 'speakers';
+            mix.channelCountMode = centered ? 'explicit' : 'max';
+            mix.connect(next);
+            context.createMediaElementSource(audio).connect(mix);
             meter = next;
             onReady?.();
         } catch {
@@ -22,6 +27,10 @@ function playbackMeter(audio, onReady) {
     audio.addEventListener('play', start);
     if (!audio.paused) void start();
     return {
+        center(enabled) {
+            centered = enabled;
+            if (mix) mix.channelCountMode = enabled ? 'explicit' : 'max';
+        },
         read: () => audio.paused || audio.ended || audio.readyState < 3 ? null : meter,
         dispose() {
             disposed = true;

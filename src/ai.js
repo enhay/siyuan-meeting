@@ -3,6 +3,7 @@
 const http = require("node:http");
 const https = require("node:https");
 const { URL } = require("node:url");
+const TRUNCATION_NOTE = "> 注意：模型输出达到长度上限，纪要可能不完整。请重新生成，或只用笔记/选择部分录音段。";
 
 function aiConfig() {
   return window.siyuan?.config?.ai || null;
@@ -187,8 +188,7 @@ function requestStream(urlString, headers, payload, { signal, onDelta } = {}) {
         let completed = false;
         const finish = () => {
           if (truncated) {
-            const note =
-              "\n\n> 注意：模型输出达到长度上限，纪要可能不完整。请重新生成，或只用笔记/选择部分录音段。";
+            const note = `\n\n${TRUNCATION_NOTE}`;
             full += note;
             onDelta?.(note, full);
           }
@@ -367,7 +367,49 @@ async function streamSummary({ system, user, signal, onDelta, resolved = getEdit
   return text;
 }
 
+// Parse the accumulated response at preview cadence and again before saving.
+// A reasoning tag or the title line may span any number of SSE events.
+function summaryOutput(raw, suggestTitle, streaming = false) {
+  let body = "";
+  let depth = 0;
+  let fence = "";
+  for (const line of raw.split("\n")) {
+    const boundary = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence || (boundary && !depth)) {
+      if (!fence) fence = boundary;
+      else if (boundary?.startsWith(fence) && line.trim() === boundary) fence = "";
+      body += line + "\n";
+      continue;
+    }
+    let visible = "";
+    let start = 0;
+    for (const match of line.matchAll(/<\/?think\s*>/gi)) {
+      if (!depth) visible += line.slice(start, match.index);
+      depth = match[0][1] === "/" ? Math.max(0, depth - 1) : depth + 1;
+      start = match.index + match[0].length;
+    }
+    if (!depth) visible += line.slice(start) + "\n";
+    body += visible.replace(/^(\s*)•[ \t]+/, "$1- ");
+  }
+  if (depth && !streaming) throw new Error("AI 推理内容未结束，请重新生成。");
+  body = body.trim();
+  if (streaming) body = body.replace(/<\/?(?:t|th|thi|thin|think)?$/i, "");
+  let title = "";
+  const marker = "[建议标题]";
+  if (suggestTitle && body.startsWith(marker)) {
+    const line = body.indexOf("\n");
+    if (line < 0) return { title, markdown: "" };
+    const name = body.slice(marker.length, line).replace(/^[：:\s]+/, "").trim();
+    if (name && !/[\p{Cc}<>\\/]/u.test(name)) title = name;
+    body = body.slice(line + 1).trimStart();
+  } else if (suggestTitle && streaming && marker.startsWith(body)) {
+    body = "";
+  }
+  return { title, markdown: body === TRUNCATION_NOTE ? "" : body };
+}
+
 module.exports = {
+  summaryOutput,
   aiConfig,
   getEditingModel,
   isConfigured,
