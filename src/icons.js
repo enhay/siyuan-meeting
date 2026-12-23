@@ -85,6 +85,9 @@ const ICONS = `
 <symbol id="iconMeetingEyeOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <path d="M3 3l18 18M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8M9.9 6.3A10 10 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.3 4M6.6 7.8C4 9.5 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.9-.3 4.1-.9"/>
 </symbol>
+<symbol id="iconMeetingCopy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+</symbol>
 `;
 
 module.exports = { ICONS };

@@ -6,6 +6,9 @@ const zlib = require("node:zlib");
 // packet-gap worth of unsent audio; longer outages are repaired from the WAV.
 const PACKET_MS = 200;
 const BUFFER_MS = 6000;
+const RECONNECT_BUFFER_MS = 2000;
+const CATCHUP_THRESHOLD_MS = 2000;
+const CATCHUP_FACTOR = 0.8;
 const FINISH_MS = 3000;
 // Final sentences reach the meeting document in batches; captions are live.
 const FLUSH_MS = 10000;
@@ -147,17 +150,23 @@ class RealtimeChannel {
     this.timer = setInterval(() => this.tick(), 20);
   }
 
-  push(packet) {
-    this.queue.push(packet);
+  trimQueue(limitMs) {
     let dropped = false;
-    while (this.queue.length && this.queue[this.queue.length - 1].endMs - this.queue[0].startMs > BUFFER_MS) {
+    while (this.queue.length && this.queue[this.queue.length - 1].endMs - this.queue[0].startMs > limitMs) {
       const first = this.queue.shift();
       this.owner.gap(first.startMs, first.endMs, this.channel);
       dropped = true;
     }
+    return dropped;
+  }
+
+  push(packet) {
+    this.queue.push(packet);
+    const dropped = this.trimQueue(BUFFER_MS);
     if (dropped && this.base !== null) {
       this.owner.diagnostic({ event: "buffer-overflow" });
       this.disconnect();
+      this.trimQueue(RECONNECT_BUFFER_MS);
     }
     void this.tick();
   }
@@ -166,6 +175,7 @@ class RealtimeChannel {
     if (this.connecting || this.closed || this.socket || !this.queue.length) return;
     this.connecting = true;
     try {
+      this.trimQueue(RECONNECT_BUFFER_MS);
       const url = await this.owner.requestUrl(this.channel);
       if (this.closed || this.ending && !this.queue.length) return;
       const socket = new this.owner.WebSocket(url);
@@ -285,6 +295,7 @@ class RealtimeChannel {
     this.socket = null;
     this.ready = false;
     this.base = null;
+    this.nextSendAt = 0;
     this.retryAt = Date.now() + 1000;
     if (socket) {
       socket.onmessage = null;
@@ -295,9 +306,10 @@ class RealtimeChannel {
   }
 
   async tick() {
-    if (this.closed || Date.now() < this.nextSendAt) return;
+    const now = Date.now();
+    if (this.closed || now < this.nextSendAt) return;
     if (!this.socket) {
-      if (!this.rejected && Date.now() >= this.retryAt) void this.connect();
+      if (!this.rejected && now >= this.retryAt) void this.connect();
       return;
     }
     if (!this.ready || this.socket.readyState !== 1 || !this.queue.length || this.socket.bufferedAmount) return;
@@ -315,7 +327,14 @@ class RealtimeChannel {
     try {
       this.socket.send(this.owner.protocol.audio(packet.data));
       this.sentEnd = packet.endMs;
-      this.nextSendAt = Date.now() + packet.endMs - packet.startMs;
+      const duration = packet.endMs - packet.startMs;
+      const queuedMs = this.queue.length
+        ? this.queue[this.queue.length - 1].endMs - this.queue[0].startMs
+        : 0;
+      const pace = queuedMs > CATCHUP_THRESHOLD_MS ? duration * CATCHUP_FACTOR : duration;
+      this.nextSendAt = !this.nextSendAt || now - this.nextSendAt > PACKET_MS * 2
+        ? now + pace
+        : this.nextSendAt + pace;
     } catch {
       this.owner.diagnostic({ event: "audio-send-failed" });
       this.queue.unshift(packet);

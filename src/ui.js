@@ -439,6 +439,7 @@ function mountMeetingTab(plugin, tab) {
           <button type="button" class="meeting-icon-btn" data-action="previous-match" aria-label="上一处匹配" title="上一处（Shift+Enter）">${icon("iconMeetingArrowUp")}</button>
           <button type="button" class="meeting-icon-btn" data-action="next-match" aria-label="下一处匹配" title="下一处（Enter）">${icon("iconMeetingArrowDown")}</button>
           <button type="button" class="meeting-btn" data-action="follow" aria-pressed="true">跟随播放</button>
+          <button type="button" class="meeting-btn" data-action="copy-transcript" title="复制全部转写文字">${icon("iconMeetingCopy")}<span>复制</span></button>
           <button type="button" class="meeting-btn meeting-transcript-edit-btn" data-action="edit-transcript">编辑转写</button>
         </div>
         <div class="meeting-transcript-reader" data-field="transcript-reader" tabindex="0" aria-label="转写阅读区">
@@ -759,7 +760,13 @@ function mountMeetingTab(plugin, tab) {
     if (live && state.followLive) scrollTranscriptTo(state, reader.scrollHeight);
     else updatePlaybackTranscript(state);
   };
+  action("copy-transcript").onclick = () => void copyTranscriptText(state);
   action("edit-transcript").onclick = () => void toggleTranscriptEditor(state);
+  reader.addEventListener("contextmenu", (event) => {
+    if (!state.transcript.length || state.transcriptEditing) return;
+    event.preventDefault();
+    openTranscriptMenu(state, event, reader);
+  });
   root.addEventListener("keydown", (event) => {
     if (resolveMeetingView(state) !== "transcript" || state.transcriptEditing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
@@ -767,6 +774,15 @@ function mountMeetingTab(plugin, tab) {
       event.stopPropagation();
       field("transcript-search").focus();
       field("transcript-search").select();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" &&
+        !event.target.closest('input, select, textarea, [contenteditable="true"]') &&
+        state.transcript.length) {
+      const section = root.querySelector('[data-section="transcript"]');
+      const selection = window.getSelection?.();
+      if (section && selection) {
+        event.preventDefault();
+        selection.selectAllChildren(section);
+      }
     } else if (event.code === "Space" && !event.ctrlKey && !event.metaKey && !event.altKey &&
         !event.target.closest('button, input, select, textarea, summary, a, [contenteditable="true"]') &&
         !isLiveTranscript(state) && state.audio.getAttribute("src")) {
@@ -1385,7 +1401,7 @@ async function refreshMaterial(state) {
     ? new Set(state.summarySelectedIds)
     : null;
   const transcript = state.transcript
-    .filter((segment) => !selected || selected.has(segment.recordingId))
+    .filter((segment) => !segment.notice && (!selected || selected.has(segment.recordingId)))
     .map((segment) => ({
       recordingId: segment.recordingId,
       startMs: segment.startMs,
@@ -1983,6 +1999,7 @@ function renderTranscriptTools(state) {
   searchField.disabled = noSearch;
   searchField.parentElement.hidden = noSearch;
   find("follow").hidden = noSearch;
+  find("copy-transcript").hidden = noSearch;
   find("previous-match").hidden = noSearch || !search;
   find("next-match").hidden = noSearch || !search;
   state.root.querySelector('[data-field="search-count"]').hidden = noSearch || !search;
@@ -2204,6 +2221,7 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     for (const segment of segments) {
       const row = h("div", "meeting-transcript-row");
       row.dataset.blockId = segment.blockId;
+      if (segment.notice) row.dataset.notice = "true";
       state.transcriptRows.push({ segment, node: row });
       const seek = h(
         "button",
@@ -2252,6 +2270,56 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     else scrollTranscriptTo(state, scrollTop);
     updatePlaybackTranscript(state);
   }
+}
+
+function formatTranscriptForCopy(segments) {
+  return segments
+    .filter((segment) => !segment.notice && String(segment.text || "").trim())
+    .map((segment) => {
+      const speaker = segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`;
+      return `[${formatDuration(segment.startMs)}] ${speaker}：${segment.text}`;
+    })
+    .join("\n");
+}
+
+async function copyText(text, successMessage) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showMessage(successMessage, 3000);
+  } catch {
+    showMessage("复制失败，请使用快捷键复制选中内容", 5000, "error");
+  }
+}
+
+async function copyTranscriptText(state) {
+  const text = formatTranscriptForCopy(state.transcript);
+  if (!text) {
+    showMessage("当前没有可复制的转写内容", 3000);
+    return;
+  }
+  await copyText(text, "转写内容已复制");
+}
+
+function openTranscriptMenu(state, event, reader) {
+  const selection = window.getSelection?.();
+  const selectedText = selection && selection.rangeCount && reader.contains(selection.anchorNode)
+    ? selection.toString().trim()
+    : "";
+  const menu = new Menu("meeting-transcript-menu");
+  if (selectedText) {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制选中内容",
+      click: () => void copyText(selectedText, "已复制选中内容"),
+    });
+  }
+  menu.addItem({
+    icon: "iconMeetingCopy",
+    label: "复制全部转写",
+    click: () => void copyTranscriptText(state),
+  });
+  menu.open({ x: event.clientX, y: event.clientY });
 }
 
 function renameTranscriptSpeaker(state, segment) {

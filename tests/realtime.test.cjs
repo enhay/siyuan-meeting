@@ -201,3 +201,80 @@ test("doubao frames become audio-relative sentences with speakers even when the 
   assert.deepEqual(JSON.parse(sentRequest.request.corpus.context).hotwords, [{ word: "星河" }]);
   assert.deepEqual(reports.at(-1).gaps, []);
 });
+
+test("timer jitter does not drift into buffer-overflow reconnect loops, and post-outage reconnect starts with fresh headroom", async () => {
+  let now = 0, timerId = 0, outage = false;
+  const timers = new Map(), diagnostics = [], reports = [];
+  const originals = { now: Date.now, setTimeout, clearTimeout, setInterval, clearInterval };
+  Date.now = () => now;
+  global.setTimeout = (fn, ms) => { const id = ++timerId; timers.set(id, { fn, at: now + ms }); return id; };
+  // Non-divisor 23ms interval models real OS timer overshoot against 200ms audio packets.
+  global.setInterval = (fn) => { const id = ++timerId; timers.set(id, { fn, at: now + 23, interval: 23 }); return id; };
+  global.clearTimeout = global.clearInterval = (id) => timers.delete(id);
+  class Socket {
+    constructor() {
+      this.readyState = 1; this.bufferedAmount = 0; this.endMs = 0; this.index = 0;
+      if (outage) { queueMicrotask(() => this.onerror?.()); return; }
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ code: 0 }) }));
+    }
+    send(data) {
+      if (typeof data === "string") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ code: 0, final: 1 }) }));
+        return;
+      }
+      const start = this.endMs;
+      this.endMs += data.byteLength / 32;
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
+        code: 0,
+        result: { slice_type: 2, index: this.index++, start_time: start, end_time: this.endMs, voice_text_str: "持续说话" },
+      }) }));
+    }
+    close() { this.readyState = 3; }
+  }
+  let realtime;
+  try {
+    realtime = new RealtimeTranscriber({
+      service: "tencent", sampleRate: 16000, channels: 1, enabled: true, configured: true,
+      requestUrl: async () => "wss://synthetic", WebSocket: Socket,
+      emit: (report) => reports.push(report), diagnostic: (event) => diagnostics.push(event),
+    });
+    let nextPush = 0, sec = 0;
+    async function runUntil(targetMs) {
+      while (now < targetMs) {
+        const nextTimerAt = Math.min(...[...timers.values()].map((timer) => timer.at), Infinity);
+        now = Math.min(nextPush, nextTimerAt, targetMs);
+        if (now === nextPush && now < targetMs) {
+          realtime.push(new Float32Array(16000), sec * 1000);
+          sec++;
+          nextPush = sec * 1000;
+        }
+        for (const [id, timer] of [...timers]) {
+          if (timer.at <= now) {
+            if (timer.interval) timer.at = now + timer.interval;
+            else timers.delete(id);
+            timer.fn();
+          }
+        }
+        for (let i = 0; i < 3; i++) await Promise.resolve();
+      }
+    }
+    // 240s continuous streaming under 23ms timer jitter: must never overflow or reconnect.
+    await runUntil(240000);
+    assert.equal(diagnostics.filter((item) => item.event === "buffer-overflow").length, 0);
+    assert.equal(diagnostics.filter((item) => item.event === "connected").length, 1);
+    assert.equal(reports.flatMap((report) => report.segments).filter((segment) => segment.notice).length, 0);
+
+    // Simulate a genuine 10s outage that overflows the 6s buffer, then 60s recovery.
+    outage = true;
+    realtime.connections[0].socket.onerror();
+    await runUntil(250000);
+    outage = false;
+    await runUntil(310000);
+    assert.equal(diagnostics.filter((item) => item.event === "buffer-overflow").length, 0);
+    assert.equal(diagnostics.filter((item) => item.event === "connected").length, 2);
+  } finally {
+    realtime?.abort();
+    Date.now = originals.now;
+    for (const name of ["setTimeout", "clearTimeout", "setInterval", "clearInterval"]) global[name] = originals[name];
+  }
+});

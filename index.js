@@ -17,6 +17,9 @@ const zlib = require("node:zlib");
 // packet-gap worth of unsent audio; longer outages are repaired from the WAV.
 const PACKET_MS = 200;
 const BUFFER_MS = 6000;
+const RECONNECT_BUFFER_MS = 2000;
+const CATCHUP_THRESHOLD_MS = 2000;
+const CATCHUP_FACTOR = 0.8;
 const FINISH_MS = 3000;
 // Final sentences reach the meeting document in batches; captions are live.
 const FLUSH_MS = 10000;
@@ -158,17 +161,23 @@ class RealtimeChannel {
     this.timer = setInterval(() => this.tick(), 20);
   }
 
-  push(packet) {
-    this.queue.push(packet);
+  trimQueue(limitMs) {
     let dropped = false;
-    while (this.queue.length && this.queue[this.queue.length - 1].endMs - this.queue[0].startMs > BUFFER_MS) {
+    while (this.queue.length && this.queue[this.queue.length - 1].endMs - this.queue[0].startMs > limitMs) {
       const first = this.queue.shift();
       this.owner.gap(first.startMs, first.endMs, this.channel);
       dropped = true;
     }
+    return dropped;
+  }
+
+  push(packet) {
+    this.queue.push(packet);
+    const dropped = this.trimQueue(BUFFER_MS);
     if (dropped && this.base !== null) {
       this.owner.diagnostic({ event: "buffer-overflow" });
       this.disconnect();
+      this.trimQueue(RECONNECT_BUFFER_MS);
     }
     void this.tick();
   }
@@ -177,6 +186,7 @@ class RealtimeChannel {
     if (this.connecting || this.closed || this.socket || !this.queue.length) return;
     this.connecting = true;
     try {
+      this.trimQueue(RECONNECT_BUFFER_MS);
       const url = await this.owner.requestUrl(this.channel);
       if (this.closed || this.ending && !this.queue.length) return;
       const socket = new this.owner.WebSocket(url);
@@ -296,6 +306,7 @@ class RealtimeChannel {
     this.socket = null;
     this.ready = false;
     this.base = null;
+    this.nextSendAt = 0;
     this.retryAt = Date.now() + 1000;
     if (socket) {
       socket.onmessage = null;
@@ -306,9 +317,10 @@ class RealtimeChannel {
   }
 
   async tick() {
-    if (this.closed || Date.now() < this.nextSendAt) return;
+    const now = Date.now();
+    if (this.closed || now < this.nextSendAt) return;
     if (!this.socket) {
-      if (!this.rejected && Date.now() >= this.retryAt) void this.connect();
+      if (!this.rejected && now >= this.retryAt) void this.connect();
       return;
     }
     if (!this.ready || this.socket.readyState !== 1 || !this.queue.length || this.socket.bufferedAmount) return;
@@ -326,7 +338,14 @@ class RealtimeChannel {
     try {
       this.socket.send(this.owner.protocol.audio(packet.data));
       this.sentEnd = packet.endMs;
-      this.nextSendAt = Date.now() + packet.endMs - packet.startMs;
+      const duration = packet.endMs - packet.startMs;
+      const queuedMs = this.queue.length
+        ? this.queue[this.queue.length - 1].endMs - this.queue[0].startMs
+        : 0;
+      const pace = queuedMs > CATCHUP_THRESHOLD_MS ? duration * CATCHUP_FACTOR : duration;
+      this.nextSendAt = !this.nextSendAt || now - this.nextSendAt > PACKET_MS * 2
+        ? now + pace
+        : this.nextSendAt + pace;
     } catch {
       this.owner.diagnostic({ event: "audio-send-failed" });
       this.queue.unshift(packet);
@@ -3202,6 +3221,9 @@ const ICONS = `
 </symbol>
 <symbol id="iconMeetingEyeOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <path d="M3 3l18 18M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8M9.9 6.3A10 10 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.3 4M6.6 7.8C4 9.5 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.9-.3 4.1-.9"/>
+</symbol>
+<symbol id="iconMeetingCopy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
 </symbol>
 `;
 
@@ -6399,10 +6421,15 @@ class TranscriptionManager {
         }
         publish("recognizing", { completedParts: job.parts.filter((part) => part.stage === "done").length });
       }
-      const results = job.parts.flatMap((part, index) => [
-        ...(index || job.gapsOnly ? [{ startMs: part.startMs, endMs: part.startMs, channel: 0, speaker: 0,
-          speakerLabel: "说明", notice: true, text: "从这里开始单独转写，说话人编号重新开始。" }] : []), ...part.segments,
-      ]);
+      const results = job.parts.flatMap((part, index) => {
+        const hasSpeakers = part.segments.some((segment) => segment.speakerLabel && segment.speakerLabel !== "说话人");
+        const needsResetNotice = part.segments.length > 0 && hasSpeakers && (index > 0 || (job.gapsOnly && part.startMs > 0));
+        return [
+          ...(needsResetNotice ? [{ startMs: part.startMs, endMs: part.startMs, channel: 0, speaker: 0,
+            speakerLabel: "说明", notice: true, text: "从这里开始单独转写，说话人编号重新开始。" }] : []),
+          ...part.segments,
+        ];
+      });
       publish("saving");
       job.phase = "saving";
       this.saveJob(job);
@@ -6933,6 +6960,7 @@ function mountMeetingTab(plugin, tab) {
           <button type="button" class="meeting-icon-btn" data-action="previous-match" aria-label="上一处匹配" title="上一处（Shift+Enter）">${icon("iconMeetingArrowUp")}</button>
           <button type="button" class="meeting-icon-btn" data-action="next-match" aria-label="下一处匹配" title="下一处（Enter）">${icon("iconMeetingArrowDown")}</button>
           <button type="button" class="meeting-btn" data-action="follow" aria-pressed="true">跟随播放</button>
+          <button type="button" class="meeting-btn" data-action="copy-transcript" title="复制全部转写文字">${icon("iconMeetingCopy")}<span>复制</span></button>
           <button type="button" class="meeting-btn meeting-transcript-edit-btn" data-action="edit-transcript">编辑转写</button>
         </div>
         <div class="meeting-transcript-reader" data-field="transcript-reader" tabindex="0" aria-label="转写阅读区">
@@ -7253,7 +7281,13 @@ function mountMeetingTab(plugin, tab) {
     if (live && state.followLive) scrollTranscriptTo(state, reader.scrollHeight);
     else updatePlaybackTranscript(state);
   };
+  action("copy-transcript").onclick = () => void copyTranscriptText(state);
   action("edit-transcript").onclick = () => void toggleTranscriptEditor(state);
+  reader.addEventListener("contextmenu", (event) => {
+    if (!state.transcript.length || state.transcriptEditing) return;
+    event.preventDefault();
+    openTranscriptMenu(state, event, reader);
+  });
   root.addEventListener("keydown", (event) => {
     if (resolveMeetingView(state) !== "transcript" || state.transcriptEditing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
@@ -7261,6 +7295,15 @@ function mountMeetingTab(plugin, tab) {
       event.stopPropagation();
       field("transcript-search").focus();
       field("transcript-search").select();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" &&
+        !event.target.closest('input, select, textarea, [contenteditable="true"]') &&
+        state.transcript.length) {
+      const section = root.querySelector('[data-section="transcript"]');
+      const selection = window.getSelection?.();
+      if (section && selection) {
+        event.preventDefault();
+        selection.selectAllChildren(section);
+      }
     } else if (event.code === "Space" && !event.ctrlKey && !event.metaKey && !event.altKey &&
         !event.target.closest('button, input, select, textarea, summary, a, [contenteditable="true"]') &&
         !isLiveTranscript(state) && state.audio.getAttribute("src")) {
@@ -7879,7 +7922,7 @@ async function refreshMaterial(state) {
     ? new Set(state.summarySelectedIds)
     : null;
   const transcript = state.transcript
-    .filter((segment) => !selected || selected.has(segment.recordingId))
+    .filter((segment) => !segment.notice && (!selected || selected.has(segment.recordingId)))
     .map((segment) => ({
       recordingId: segment.recordingId,
       startMs: segment.startMs,
@@ -8477,6 +8520,7 @@ function renderTranscriptTools(state) {
   searchField.disabled = noSearch;
   searchField.parentElement.hidden = noSearch;
   find("follow").hidden = noSearch;
+  find("copy-transcript").hidden = noSearch;
   find("previous-match").hidden = noSearch || !search;
   find("next-match").hidden = noSearch || !search;
   state.root.querySelector('[data-field="search-count"]').hidden = noSearch || !search;
@@ -8698,6 +8742,7 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     for (const segment of segments) {
       const row = h("div", "meeting-transcript-row");
       row.dataset.blockId = segment.blockId;
+      if (segment.notice) row.dataset.notice = "true";
       state.transcriptRows.push({ segment, node: row });
       const seek = h(
         "button",
@@ -8746,6 +8791,56 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
     else scrollTranscriptTo(state, scrollTop);
     updatePlaybackTranscript(state);
   }
+}
+
+function formatTranscriptForCopy(segments) {
+  return segments
+    .filter((segment) => !segment.notice && String(segment.text || "").trim())
+    .map((segment) => {
+      const speaker = segment.speakerLabel || `说话人 ${Number(segment.speaker || 0) + 1}`;
+      return `[${formatDuration(segment.startMs)}] ${speaker}：${segment.text}`;
+    })
+    .join("\n");
+}
+
+async function copyText(text, successMessage) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showMessage(successMessage, 3000);
+  } catch {
+    showMessage("复制失败，请使用快捷键复制选中内容", 5000, "error");
+  }
+}
+
+async function copyTranscriptText(state) {
+  const text = formatTranscriptForCopy(state.transcript);
+  if (!text) {
+    showMessage("当前没有可复制的转写内容", 3000);
+    return;
+  }
+  await copyText(text, "转写内容已复制");
+}
+
+function openTranscriptMenu(state, event, reader) {
+  const selection = window.getSelection?.();
+  const selectedText = selection && selection.rangeCount && reader.contains(selection.anchorNode)
+    ? selection.toString().trim()
+    : "";
+  const menu = new Menu("meeting-transcript-menu");
+  if (selectedText) {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制选中内容",
+      click: () => void copyText(selectedText, "已复制选中内容"),
+    });
+  }
+  menu.addItem({
+    icon: "iconMeetingCopy",
+    label: "复制全部转写",
+    click: () => void copyTranscriptText(state),
+  });
+  menu.open({ x: event.clientX, y: event.clientY });
 }
 
 function renameTranscriptSpeaker(state, segment) {
