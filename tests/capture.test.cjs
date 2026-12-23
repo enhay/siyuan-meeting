@@ -141,3 +141,24 @@ test("capture accepts silent PCM on start, resume and reconnect while still reje
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("capture permission checks synchronously grant media only to the capture main frame", () => {
+  const { installMediaPermissions } = require("../capture/permissions.cjs");
+  let check, request;
+  const contents = { id: 35, session: {
+    setPermissionCheckHandler(handler) { check = handler; },
+    setPermissionRequestHandler(handler) { request = handler; },
+  } };
+  installMediaPermissions(contents);
+  for (const [source, permission, isMainFrame, expected] of [
+    [contents, "media", true, true],
+    [{ id: 36 }, "media", true, false],
+    [contents, "media", false, false],
+    [contents, "geolocation", true, false],
+  ]) {
+    assert.equal(check(source, permission, "file://", { isMainFrame }), expected);
+    let granted;
+    request(source, permission, (value) => { granted = value; }, { isMainFrame });
+    assert.equal(granted, expected);
+  }
+});

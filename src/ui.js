@@ -875,7 +875,8 @@ function mountMeetingTab(plugin, tab) {
         refreshSummaries(state),
       ]);
       await safeRefreshMaterial(state);
-      await loadDevices(state);
+      // Opening notes must still work if the capture window is unavailable.
+      await loadDevices(state).catch((error) => console.warn("[siyuan-meeting] microphone list", error));
       renderChrome(state, field, action);
       renderMeetingView(state);
       renderBanners(state);

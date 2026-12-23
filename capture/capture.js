@@ -148,12 +148,11 @@ function fail(error, { keepStore = true } = {}) {
 
 async function devices() {
   const list = await navigator.mediaDevices.enumerateDevices();
-  let index = 0;
   return list
     .filter((device) => device.kind === "audioinput")
     .map((device) => ({
       deviceId: device.deviceId,
-      label: device.label || `麦克风 ${++index}`,
+      label: device.label,
     }));
 }
 

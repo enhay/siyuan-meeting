@@ -624,14 +624,10 @@ class MeetingController {
 
   async getDevices(force = false) {
     if (!force && this.devices.length) return this.devices.slice();
-    try {
-      this.devices = await this.execCapture("window.meetingDevices()");
-      this.state.devices = this.devices;
-      this.emit();
-      return this.devices.slice();
-    } catch {
-      return [];
-    }
+    this.devices = await this.execCapture("window.meetingDevices()");
+    this.state.devices = this.devices;
+    this.emit();
+    return this.devices.slice();
   }
 
   async ensureCapture() {
@@ -675,14 +671,7 @@ class MeetingController {
       this.emit();
     });
 
-    const isCapture = (contents) => contents?.id === capture.webContents.id;
-    isolated.setPermissionCheckHandler(
-      (contents, permission, origin, details) =>
-        isCapture(contents) && permission === "media" && details?.isMainFrame === true,
-    );
-    isolated.setPermissionRequestHandler((contents, permission, callback, details) =>
-      callback(isCapture(contents) && permission === "media" && details.isMainFrame === true),
-    );
+    remote.require(path.join(root, "permissions.cjs")).installMediaPermissions(capture.webContents);
     // Doubao accepts its key only in request headers. The capture window opens
     // the connection without it and the main window adds the headers here.
     const doubaoFilter = { urls: [`${new URL(doubao.REALTIME_URL).origin}/*`] };

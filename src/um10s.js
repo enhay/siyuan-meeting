@@ -7,7 +7,11 @@ const { createInterface } = require("node:readline");
 function um10sDeviceId(devices) {
   const matches = devices.filter(({ deviceId, label }) =>
     deviceId && deviceId !== "default" && deviceId !== "communications" && /^UM10S\b/i.test(label.trim()));
-  if (matches.length !== 1) throw new Error("请连接一支 UM10S 并允许思源访问麦克风");
+  if (matches.length > 1) throw new Error("检测到多支 UM10S，请只连接一支");
+  if (!matches.length) {
+    if (devices.some((device) => !device.label)) throw new Error("未获取到麦克风名称，请刷新录音设备");
+    throw new Error("录音设备中未找到 UM10S，请检查连接");
+  }
   return matches[0].deviceId;
 }
 

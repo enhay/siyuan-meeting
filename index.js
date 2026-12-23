@@ -2093,14 +2093,10 @@ class MeetingController {
 
   async getDevices(force = false) {
     if (!force && this.devices.length) return this.devices.slice();
-    try {
-      this.devices = await this.execCapture("window.meetingDevices()");
-      this.state.devices = this.devices;
-      this.emit();
-      return this.devices.slice();
-    } catch {
-      return [];
-    }
+    this.devices = await this.execCapture("window.meetingDevices()");
+    this.state.devices = this.devices;
+    this.emit();
+    return this.devices.slice();
   }
 
   async ensureCapture() {
@@ -2144,14 +2140,7 @@ class MeetingController {
       this.emit();
     });
 
-    const isCapture = (contents) => contents?.id === capture.webContents.id;
-    isolated.setPermissionCheckHandler(
-      (contents, permission, origin, details) =>
-        isCapture(contents) && permission === "media" && details?.isMainFrame === true,
-    );
-    isolated.setPermissionRequestHandler((contents, permission, callback, details) =>
-      callback(isCapture(contents) && permission === "media" && details.isMainFrame === true),
-    );
+    remote.require(path.join(root, "permissions.cjs")).installMediaPermissions(capture.webContents);
     // Doubao accepts its key only in request headers. The capture window opens
     // the connection without it and the main window adds the headers here.
     const doubaoFilter = { urls: [`${new URL(doubao.REALTIME_URL).origin}/*`] };
@@ -7380,7 +7369,8 @@ function mountMeetingTab(plugin, tab) {
         refreshSummaries(state),
       ]);
       await safeRefreshMaterial(state);
-      await loadDevices(state);
+      // Opening notes must still work if the capture window is unavailable.
+      await loadDevices(state).catch((error) => console.warn("[siyuan-meeting] microphone list", error));
       renderChrome(state, field, action);
       renderMeetingView(state);
       renderBanners(state);
@@ -10265,7 +10255,11 @@ const { createInterface } = require("node:readline");
 function um10sDeviceId(devices) {
   const matches = devices.filter(({ deviceId, label }) =>
     deviceId && deviceId !== "default" && deviceId !== "communications" && /^UM10S\b/i.test(label.trim()));
-  if (matches.length !== 1) throw new Error("请连接一支 UM10S 并允许思源访问麦克风");
+  if (matches.length > 1) throw new Error("检测到多支 UM10S，请只连接一支");
+  if (!matches.length) {
+    if (devices.some((device) => !device.label)) throw new Error("未获取到麦克风名称，请刷新录音设备");
+    throw new Error("录音设备中未找到 UM10S，请检查连接");
+  }
   return matches[0].deviceId;
 }
 
