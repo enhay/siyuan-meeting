@@ -2,7 +2,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { findTranscriptMatches, playbackSegments, transcriptRecordings } = require("../src/transcript-view");
+const { findTranscriptMatches, playbackSegments, transcriptRecordings, visibleMeetingViews } = require("../src/transcript-view");
 
 test("transcript remains visible when its native recording block is removed", () => {
   const records = transcriptRecordings([{ recordingId: "existing" }], [{ recordingId: "removed" }, { recordingId: "removed" }]);
@@ -29,4 +29,14 @@ test("playback selects simultaneous channels in the selected recording and chang
   ];
   assert.deepEqual(playbackSegments(segments, "online", 750).map((segment) => segment.blockId), ["me", "them"]);
   assert.deepEqual(playbackSegments(segments, "online", 1000).map((segment) => segment.blockId), ["them", "next"]);
+});
+
+test("meeting views reveal progressively by meeting state while keeping the active view accessible", () => {
+  assert.deepEqual(visibleMeetingViews({}), ["notes"]);
+  assert.deepEqual(visibleMeetingViews({ hasNotes: true }), ["summary", "notes"]);
+  assert.deepEqual(visibleMeetingViews({ live: true, hasNotes: true, hasRecordings: true }), ["notes", "transcript"]);
+  assert.deepEqual(visibleMeetingViews({ live: true, hasSummary: true, hasRecordings: true }), ["summary", "notes", "transcript"]);
+  assert.deepEqual(visibleMeetingViews({ hasRecordings: true }), ["summary", "notes", "transcript"]);
+  assert.deepEqual(visibleMeetingViews({ currentView: "summary" }), ["summary", "notes"]);
+  assert.deepEqual(visibleMeetingViews({ live: true, currentView: "summary" }), ["summary", "notes", "transcript"]);
 });

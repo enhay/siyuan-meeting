@@ -21,29 +21,6 @@ function appendOptions(select, templates, selectedId) {
   }
 }
 
-function createTemplatePicker({ store, selectedId, disabled = false, onSelect, onManage }) {
-  const wrapper = node("div", "meeting-template-picker");
-  const select = document.createElement("select");
-  select.className = "meeting-summary-template";
-  select.setAttribute("aria-label", "纪要模板");
-  const templates = store.list();
-  appendOptions(select, templates, selectedId);
-  if (!store.get(selectedId)) {
-    const missing = new Option("模板不可用，请重新选择", selectedId, true, true);
-    missing.disabled = true;
-    select.prepend(missing);
-  }
-  select.value = selectedId;
-  select.disabled = disabled;
-  select.onchange = () => onSelect(select.value);
-  const manage = node("button", "meeting-link", "管理模板");
-  manage.type = "button";
-  manage.disabled = disabled;
-  manage.onclick = onManage;
-  wrapper.append(select, manage);
-  return wrapper;
-}
-
 function createTemplateManager({ store, selectedId = "general", onUse, onClose, confirm, embedded = false }) {
   let currentId = store.get(selectedId)?.id || "general";
   let original = null;
@@ -225,4 +202,4 @@ function openTemplateManager(options) {
   return dialog;
 }
 
-module.exports = { createTemplatePicker, createTemplateManager, openTemplateManager };
+module.exports = { createTemplateManager, openTemplateManager };

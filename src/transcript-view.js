@@ -24,4 +24,29 @@ function transcriptRecordings(recordings, segments) {
   return [...recordings, ...missing];
 }
 
-module.exports = { findTranscriptMatches, playbackSegments, transcriptRecordings };
+function visibleMeetingViews({
+  live = false,
+  hasRecordings = false,
+  hasTranscript = false,
+  hasSummary = false,
+  hasNotes = false,
+  summaryBusy = false,
+  summaryPending = false,
+  currentView = "",
+} = {}) {
+  const showTranscript = Boolean(live || hasRecordings || hasTranscript || currentView === "transcript");
+  const showSummary = Boolean(
+    hasSummary ||
+    summaryBusy ||
+    summaryPending ||
+    currentView === "summary" ||
+    (!live && (hasRecordings || hasTranscript || hasNotes)),
+  );
+  const views = [];
+  if (showSummary) views.push("summary");
+  views.push("notes");
+  if (showTranscript) views.push("transcript");
+  return views;
+}
+
+module.exports = { findTranscriptMatches, playbackSegments, transcriptRecordings, visibleMeetingViews };

@@ -88,6 +88,15 @@ const ICONS = `
 <symbol id="iconMeetingCopy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
   <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
 </symbol>
+<symbol id="iconMeetingNotes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 6.5h14M5 12h14M5 17.5h9"/>
+</symbol>
+<symbol id="iconMeetingWave" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+  <path d="M4 10v4M8 7v10M12 4.5v15M16 7.5v9M20 10v4"/>
+</symbol>
+<symbol id="iconMeetingEdit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M16.5 4.5 19.5 7.5 8.5 18.5 4.5 19.5 5.5 15.5Z"/>
+</symbol>
 `;
 
 module.exports = { ICONS };

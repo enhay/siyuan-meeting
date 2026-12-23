@@ -10,10 +10,10 @@ const meetingStore = require("./meeting-store");
 const { parseHotwords, effectiveHotwords, validateHotwords } = require("./hotwords");
 const prompts = require("./prompts");
 const { templateOutline } = require("./summary-templates");
-const { createTemplatePicker, createTemplateManager, openTemplateManager } = require("./template-ui");
+const { createTemplateManager, openTemplateManager } = require("./template-ui");
 const ai = require("./ai");
 const { secret } = require("./transcription");
-const { findTranscriptMatches, playbackSegments, transcriptRecordings } = require("./transcript-view");
+const { findTranscriptMatches, playbackSegments, transcriptRecordings, visibleMeetingViews } = require("./transcript-view");
 const {
   formatDuration,
   formatClock,
@@ -178,15 +178,15 @@ function renderTranscriptionFeedback(state, recordingId) {
   renderViewStatus(state);
   if (resolveMeetingView(state) !== "transcript") return;
   const recording = state.recordings.find((item) => item.recordingId === recordingId);
-  const card = Array.from(state.root.querySelectorAll(".meeting-segment")).find((item) => item.dataset.recordingId === recordingId);
-  const bar = Array.from(state.root.querySelectorAll(".meeting-segment-bar")).find((item) => item.dataset.recordingId === recordingId);
-  if (recording && card) updateSegmentTask(state, recording, card, bar || card);
+  if (recording && state.player?.recording?.recordingId === recordingId) {
+    updatePlayerSegmentAction(state, recording);
+  }
   const area = state.root.querySelector(".meeting-task-feedback");
   if (area) {
     const processing = renderTaskFeedback(state, area);
     const emptyText = area.parentElement.querySelector(".meeting-empty__text");
     if (emptyText && state.recordings.length && state.plugin.transcription.isConfigured()) {
-      rootSetText(emptyText, processing ? "完成后，转写文字会显示在这里。" : "点击录音段上的「识别整段」。");
+      rootSetText(emptyText, processing ? "完成后，转写文字会显示在这里。" : "点击播放条上的「识别整段」。");
     }
   }
 }
@@ -351,6 +351,12 @@ function confirmDialog(title, message, confirmLabel, { option = "", danger = fal
   });
 }
 
+function syncTitleHeight(input) {
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.max(32, input.scrollHeight)}px`;
+}
+
 function mountMeetingTab(plugin, tab) {
   const docId = String(tab.data?.id || "");
   const root = document.createElement("div");
@@ -359,15 +365,26 @@ function mountMeetingTab(plugin, tab) {
   const viewId = `${plugin.name}-${docId}`;
   root.innerHTML = `
     <header class="meeting-header">
-      <div class="meeting-crumb">
-        <span class="meeting-crumb__icon">${icon("iconMeetingCalendar")}</span>
-        <input class="meeting-title" aria-label="会议标题" placeholder="未命名会议" spellcheck="false" autocomplete="off">
+      <div class="meeting-view-slot">
+        <div class="meeting-view-switcher meeting-switcher" role="tablist" aria-label="会议视角" hidden>
+          <button type="button" role="tab" id="${viewId}-summary-tab" aria-controls="${viewId}-summary-panel" data-view="summary" aria-selected="false">
+            <span class="meeting-tab__icon" data-field="summary-tab-icon">${icon("iconMeetingSparkle")}</span>
+            <span class="meeting-tab__label"><span>纪要</span><span class="meeting-tab__sub" data-field="summary-tab-sub"></span></span>
+            <span class="meeting-tab__suffix" data-field="summary-tab-suffix" hidden>${icon("iconMeetingChevron")}</span>
+          </button>
+          <button type="button" role="tab" id="${viewId}-notes-tab" aria-controls="${viewId}-notes-panel" data-view="notes" aria-selected="true">
+            <span class="meeting-tab__icon">${icon("iconMeetingNotes")}</span>
+            <span class="meeting-tab__label"><span>笔记</span></span>
+          </button>
+          <button type="button" role="tab" id="${viewId}-transcript-tab" aria-controls="${viewId}-transcript-panel" data-view="transcript" aria-selected="false">
+            <span class="meeting-tab__icon" data-field="transcript-tab-icon">${icon("iconMeetingWave")}</span>
+            <span class="meeting-tab__label"><span data-field="transcript-tab-label">转写</span></span>
+            <span class="meeting-tab__suffix" data-field="transcript-tab-suffix" hidden>${icon("iconMeetingEdit")}</span>
+          </button>
+        </div>
+        <div class="meeting-summary-popover" data-field="summary-popover" role="dialog" aria-label="纪要设置" hidden></div>
       </div>
       <div class="meeting-header__spacer"></div>
-      <div class="meeting-header__actions">
-        <button class="meeting-btn meeting-open-doc" data-action="open-doc">在思源中编辑</button>
-        <button class="meeting-icon-btn" data-action="more" data-menu="true" aria-haspopup="menu" aria-label="更多操作" title="更多">${icon("iconMeetingMore")}</button>
-      </div>
       <div class="meeting-controlbar">
         <div class="meeting-controlbar__setup">
           <div class="meeting-recording-preparation" data-field="recording-preparation">
@@ -376,6 +393,8 @@ function mountMeetingTab(plugin, tab) {
               <div class="meeting-mode" role="group" aria-label="录音模式">
                 <button type="button" data-mode="offline"><span>线下会议</span><small>录下你和身边人的声音</small></button>
                 <button type="button" data-mode="online"><span>线上会议</span><small>同时录下麦克风和电脑播放的声音，请使用耳机</small></button>
+                <div class="meeting-mode__divider" role="separator"></div>
+                <button type="button" data-action="open-hotwords"><span data-field="hotwords-mode-label">本场热词</span><small>调整人名、产品名与术语词表</small></button>
               </div>
             </details>
             <button class="meeting-btn meeting-btn--start" data-action="start">
@@ -389,6 +408,8 @@ function mountMeetingTab(plugin, tab) {
             <div class="meeting-recording-menu__panel">
               <button type="button" data-action="prepare-recording"><span>现场补录</span><small>选择本段录音方式，新增一段录音</small></button>
               <button type="button" data-action="import-audio"><span>添加已有录音</span><small>导入手机或录音笔保存的文件</small></button>
+              <div class="meeting-mode__divider" role="separator"></div>
+              <button type="button" data-action="open-hotwords-menu"><span data-field="hotwords-menu-label">本场热词</span><small>调整人名、产品名与术语词表</small></button>
             </div>
           </details>
         </div>
@@ -412,44 +433,49 @@ function mountMeetingTab(plugin, tab) {
           </button>
         </div>
       </div>
+      <div class="meeting-header__actions">
+        <button class="meeting-icon-btn meeting-open-doc" data-action="open-doc" aria-label="在思源中编辑" title="在思源中编辑">${icon("iconMeetingOpen")}</button>
+        <button class="meeting-icon-btn" data-action="more" data-menu="true" aria-haspopup="menu" aria-label="更多操作" title="更多">${icon("iconMeetingMore")}</button>
+      </div>
     </header>
-    <div class="meeting-content-nav">
-      <div class="meeting-view-switcher meeting-switcher" role="tablist" aria-label="会议视图">
-        <button type="button" role="tab" id="${viewId}-summary-tab" aria-controls="${viewId}-summary-panel" data-view="summary" aria-selected="false">纪要</button>
-        <button type="button" role="tab" id="${viewId}-notes-tab" aria-controls="${viewId}-notes-panel" data-view="notes" aria-selected="true">笔记</button>
-        <button type="button" role="tab" id="${viewId}-transcript-tab" aria-controls="${viewId}-transcript-panel" data-view="transcript" aria-selected="false">转写</button>
-      </div>
-      <div class="meeting-content-nav__settings">
-        <div class="meeting-hotwords" data-field="hotwords"></div>
-      </div>
-    </div>
     <div class="meeting-hint" data-field="hint"></div>
     <div class="meeting-banners" data-field="banners"></div>
-    <div class="meeting-body">
-      <div class="meeting-editor" data-field="editor" role="tabpanel" id="${viewId}-notes-panel" aria-labelledby="${viewId}-notes-tab"></div>
-      <section class="meeting-view meeting-view--summary" data-view-content="summary" role="tabpanel" id="${viewId}-summary-panel" aria-labelledby="${viewId}-summary-tab" hidden></section>
-      <section class="meeting-view meeting-view--transcript" data-view-content="transcript" role="tabpanel" id="${viewId}-transcript-panel" aria-labelledby="${viewId}-transcript-tab" hidden>
-        <div class="meeting-audio-section">
-          <div class="meeting-recordings-section" data-section="recordings"></div>
-          <div class="meeting-player-section" data-section="player"></div>
-        </div>
-        <div class="meeting-transcript-tools">
-          <span class="meeting-view-title">转写</span><span class="meeting-view-count" data-field="transcript-count"></span>
-          <label class="meeting-search meeting-transcript-search">${icon("iconMeetingSearch")}<input type="search" data-field="transcript-search" aria-label="搜索转写内容" placeholder="搜索转写内容"></label>
-          <span class="meeting-search-count" data-field="search-count" role="status" aria-live="polite"></span>
-          <button type="button" class="meeting-icon-btn" data-action="previous-match" aria-label="上一处匹配" title="上一处（Shift+Enter）">${icon("iconMeetingArrowUp")}</button>
-          <button type="button" class="meeting-icon-btn" data-action="next-match" aria-label="下一处匹配" title="下一处（Enter）">${icon("iconMeetingArrowDown")}</button>
-          <button type="button" class="meeting-btn" data-action="follow" aria-pressed="true">跟随播放</button>
-          <button type="button" class="meeting-btn" data-action="copy-transcript" title="复制全部转写文字">${icon("iconMeetingCopy")}<span>复制</span></button>
-          <button type="button" class="meeting-btn meeting-transcript-edit-btn" data-action="edit-transcript">编辑转写</button>
-        </div>
-        <div class="meeting-transcript-reader" data-field="transcript-reader" tabindex="0" aria-label="转写阅读区">
-          <div class="meeting-transcript-section" data-section="transcript"></div>
-        </div>
-        <button type="button" hidden class="meeting-btn meeting-return" data-action="return-current"></button>
-        <div class="meeting-transcript-native-editor" data-field="transcript-editor" hidden></div>
-      </section>
-    </div>`;
+    <div class="meeting-sheet">
+      <div class="meeting-doc-anchor">
+        <textarea class="meeting-title" rows="1" aria-label="会议标题" placeholder="未命名会议" spellcheck="false" autocomplete="off"></textarea>
+        <div class="meeting-doc-meta" data-field="doc-meta"></div>
+      </div>
+      <div class="meeting-body">
+        <div class="meeting-editor" data-field="editor" role="tabpanel" id="${viewId}-notes-panel" aria-labelledby="${viewId}-notes-tab"></div>
+        <section class="meeting-view meeting-view--summary" data-view-content="summary" role="tabpanel" id="${viewId}-summary-panel" aria-labelledby="${viewId}-summary-tab" hidden></section>
+        <section class="meeting-view meeting-view--transcript" data-view-content="transcript" role="tabpanel" id="${viewId}-transcript-panel" aria-labelledby="${viewId}-transcript-tab" hidden>
+          <div class="meeting-audio-section">
+            <div class="meeting-player-section" data-section="player"></div>
+          </div>
+          <div class="meeting-transcript-find" data-field="transcript-find" hidden>
+            <label class="meeting-search meeting-transcript-search">${icon("iconMeetingSearch")}<input type="search" data-field="transcript-search" aria-label="搜索转写内容" placeholder="搜索转写内容"></label>
+            <span class="meeting-search-count" data-field="search-count" role="status" aria-live="polite"></span>
+            <button type="button" class="meeting-icon-btn" data-action="previous-match" aria-label="上一处匹配" title="上一处（Shift+Enter）">${icon("iconMeetingArrowUp")}</button>
+            <button type="button" class="meeting-icon-btn" data-action="next-match" aria-label="下一处匹配" title="下一处（Enter）">${icon("iconMeetingArrowDown")}</button>
+            <button type="button" class="meeting-icon-btn" data-action="close-search" aria-label="关闭搜索" title="关闭（Esc）">${icon("iconMeetingClose")}</button>
+          </div>
+          <div class="meeting-transcript-reader" data-field="transcript-reader" tabindex="0" aria-label="转写阅读区">
+            <div class="meeting-transcript-section" data-section="transcript"></div>
+          </div>
+          <button type="button" hidden class="meeting-btn meeting-return" data-action="return-current"></button>
+          <div class="meeting-transcript-native-editor" data-field="transcript-editor" hidden></div>
+        </section>
+      </div>
+    </div>
+    <div class="meeting-mini-player" data-field="mini-player" role="region" aria-label="跨视图回听控制" hidden>
+      <button type="button" class="meeting-mini-player__play" data-action="mini-toggle" aria-label="暂停回听">${icon("iconMeetingPause")}</button>
+      <span class="meeting-mini-player__wave" aria-hidden="true">${icon("iconMeetingWave")}</span>
+      <span class="meeting-mini-player__label" data-field="mini-label"></span>
+      <span class="meeting-mini-player__times" data-field="mini-times">00:00 / 00:00</span>
+      <button type="button" class="meeting-link" data-action="mini-locate">定位转写</button>
+      <button type="button" class="meeting-icon-btn meeting-mini-player__close" data-action="mini-close" aria-label="关闭迷你播放器" title="关闭并暂停">${icon("iconMeetingClose")}</button>
+    </div>
+    <div class="meeting-hotwords-host" data-field="hotwords" hidden></div>`;
   tab.element.replaceChildren(root);
 
   const field = (name) => root.querySelector(`[data-field="${name}"]`);
@@ -483,11 +509,15 @@ function mountMeetingTab(plugin, tab) {
     summaryTemplateSaving: false,
     summaryBasisInitialized: "",
     summaryAbort: null,
+    summaryPopoverOpen: false,
     material: null,
     materialDirty: true,
+    hasNotes: false,
+    visibleViews: ["notes"],
     selectedRecordingId: "",
     transcriptEditing: false,
     transcriptProtyle: null,
+    transcriptSearchOpen: false,
     transcriptQuery: "",
     transcriptMatches: [],
     activeMatch: -1,
@@ -499,6 +529,7 @@ function mountMeetingTab(plugin, tab) {
     transcriptScrollTop: 0,
     peaks: null,
     playbackRate: 1,
+    miniPlayerVisible: false,
     audio: new Audio(),
     ui,
     snapshot: plugin.controller.snapshot(),
@@ -507,6 +538,7 @@ function mountMeetingTab(plugin, tab) {
     recordingSettingsDialog: null,
     hotwordsDialog: null,
     hotwordsContainer: field("hotwords"),
+    hotwordError: "",
     recordingPreparation: false,
     mode: plugin.controller.getPrefs().mode || "offline",
     protyle: null,
@@ -584,6 +616,7 @@ function mountMeetingTab(plugin, tab) {
       }
       state.transcriptEditing = false;
       state.followPlayback = state.followLive = false;
+      state.transcriptSearchOpen = Boolean(hit.query);
       field("transcript-search").value = state.transcriptQuery = hit.query;
     }
     setMeetingView(state, hit.view);
@@ -655,6 +688,7 @@ function mountMeetingTab(plugin, tab) {
       if (!title || title === state.meeting.title) return;
       state.meeting.title = title;
       titleInput.value = title;
+      syncTitleHeight(titleInput);
       state.tab.tab?.updateTitle?.(title);
       state.controller.noteMeetingTitle(docId, title);
       state.materialDirty = true;
@@ -674,7 +708,10 @@ function mountMeetingTab(plugin, tab) {
       const renamedId = payload.data?.id;
       if ((!renamedId || renamedId === docId) && title && state.meeting) {
         state.meeting.title = title;
-        if (document.activeElement !== titleInput) titleInput.value = title;
+        if (document.activeElement !== titleInput) {
+          titleInput.value = title;
+          syncTitleHeight(titleInput);
+        }
         state.tab.tab?.updateTitle?.(title);
         state.controller.noteMeetingTitle(docId, title);
       }
@@ -689,14 +726,22 @@ function mountMeetingTab(plugin, tab) {
   plugin.eventBus.on("ws-main", onWs);
   onCleanup(() => plugin.eventBus.off("ws-main", onWs));
 
+  const titleObserver = new ResizeObserver(() => syncTitleHeight(titleInput));
+  titleObserver.observe(titleInput);
+  onCleanup(() => titleObserver.disconnect());
+  titleInput.addEventListener("input", () => {
+    if (/[\r\n]/.test(titleInput.value)) titleInput.value = titleInput.value.replace(/[\r\n]+/g, " ");
+    syncTitleHeight(titleInput);
+  });
   titleInput.addEventListener("change", () => void renameFromInput(state, titleInput));
   titleInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();
       titleInput.blur();
     }
     if (event.key === "Escape") {
       titleInput.value = state.meeting?.title || "";
+      syncTitleHeight(titleInput);
       titleInput.blur();
     }
   });
@@ -712,11 +757,27 @@ function mountMeetingTab(plugin, tab) {
     });
   });
 
-  const popup = ".meeting-mode-picker, .meeting-recording-menu, .meeting-hotwords__disclosure, .meeting-summary-options";
+  const openHotwordsFromSetup = () => {
+    root.querySelector(".meeting-mode-picker").open = false;
+    root.querySelector(".meeting-recording-menu").open = false;
+    openMeetingHotwords(state);
+  };
+  action("open-hotwords").addEventListener("click", openHotwordsFromSetup);
+  action("open-hotwords-menu").addEventListener("click", openHotwordsFromSetup);
+
+  const popup = ".meeting-mode-picker, .meeting-recording-menu";
+  const closeSummaryPopover = () => {
+    if (!state.summaryPopoverOpen) return;
+    state.summaryPopoverOpen = false;
+    renderSummaryPopover(state);
+    renderViewSwitcher(state);
+  };
   const closeOutside = (target) => {
     for (const details of root.querySelectorAll(popup)) {
       if (details.open && !details.contains(target)) details.open = false;
     }
+    const viewSlot = root.querySelector(".meeting-view-slot");
+    if (state.summaryPopoverOpen && viewSlot && !viewSlot.contains(target)) closeSummaryPopover();
   };
   const outside = (event) => closeOutside(event.target);
   document.addEventListener("pointerdown", outside, true);
@@ -725,6 +786,12 @@ function mountMeetingTab(plugin, tab) {
     if (event.target.matches(popup) && event.target.open) closeOutside(event.target);
   }, true);
   root.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.defaultPrevented && state.summaryPopoverOpen) {
+      event.preventDefault();
+      closeSummaryPopover();
+      root.querySelector('[data-view="summary"]')?.focus();
+      return;
+    }
     const details = event.target.closest(popup);
     if (event.key !== "Escape" || event.defaultPrevented || !details?.open) return;
     event.preventDefault();
@@ -757,6 +824,24 @@ function mountMeetingTab(plugin, tab) {
   action("pause").addEventListener("click", () => void togglePause(state));
   action("stop").addEventListener("click", () => void stopMeeting(state));
   action("more").addEventListener("click", () => openMoreMenu(state));
+
+  action("mini-toggle").addEventListener("click", () => {
+    if (!state.audio.getAttribute("src")) return;
+    if (state.audio.paused) void playAudio(state);
+    else state.audio.pause();
+  });
+  action("mini-locate").addEventListener("click", () => {
+    state.followPlayback = true;
+    state.playbackKey = null;
+    setMeetingView(state, "transcript");
+    updatePlaybackTranscript(state, true);
+  });
+  action("mini-close").addEventListener("click", () => {
+    state.miniPlayerVisible = false;
+    state.audio.pause();
+    updateMiniPlayer(state);
+  });
+
   const reader = field("transcript-reader");
   reader.addEventListener("scroll", () => {
     if (Math.abs(reader.scrollTop - state.transcriptScrollTop) > 1) {
@@ -766,6 +851,25 @@ function mountMeetingTab(plugin, tab) {
     }
     state.transcriptScrollTop = reader.scrollTop;
   });
+  const openTranscriptSearch = () => {
+    if (state.transcriptEditing || !visibleTranscript(state).length) return;
+    state.transcriptSearchOpen = true;
+    renderTranscriptTools(state);
+    const input = field("transcript-search");
+    input.focus();
+    input.select();
+  };
+  const closeTranscriptSearch = () => {
+    state.transcriptSearchOpen = false;
+    field("transcript-search").value = state.transcriptQuery = "";
+    state.activeMatch = -1;
+    renderTranscript(state);
+    reader.focus();
+  };
+  state.toggleTranscriptSearch = () => {
+    if (state.transcriptSearchOpen) closeTranscriptSearch();
+    else openTranscriptSearch();
+  };
   field("transcript-search").addEventListener("input", (event) => {
     state.transcriptQuery = event.target.value;
     state.activeMatch = -1;
@@ -780,47 +884,52 @@ function mountMeetingTab(plugin, tab) {
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      event.target.value = state.transcriptQuery = "";
-      renderTranscript(state);
-      reader.focus();
+      closeTranscriptSearch();
     }
   });
   action("previous-match").onclick = () => navigateTranscriptMatch(state, -1);
   action("next-match").onclick = () => navigateTranscriptMatch(state, 1);
-  action("follow").onclick = () => {
+  action("close-search").onclick = () => closeTranscriptSearch();
+  action("return-current").onclick = () => {
     const live = isLiveTranscript(state);
-    if (live) state.followLive = !state.followLive;
-    else state.followPlayback = !state.followPlayback;
+    if (live) state.followLive = true;
+    else state.followPlayback = true;
     state.playbackKey = null;
     renderTranscriptTools(state);
-    if (live && state.followLive) scrollTranscriptTo(state, reader.scrollHeight);
+    if (live) scrollTranscriptTo(state, reader.scrollHeight);
     else updatePlaybackTranscript(state, true);
   };
-  action("return-current").onclick = () => action("follow").click();
-  action("copy-transcript").onclick = () => void copyTranscriptText(state);
-  action("edit-transcript").onclick = () => void toggleTranscriptEditor(state);
   reader.addEventListener("contextmenu", (event) => {
     if (!visibleTranscript(state).length || state.transcriptEditing) return;
     event.preventDefault();
     openTranscriptMenu(state, event, reader);
   });
   root.addEventListener("keydown", (event) => {
+    if (resolveMeetingView(state) === "transcript" && state.transcriptEditing &&
+        ((event.key === "Escape" && !root.querySelector(".meeting-transcript-native-editor .protyle-hint:not(.fn__none), .meeting-transcript-native-editor .protyle-util:not(.fn__none)")) ||
+         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s"))) {
+      event.preventDefault();
+      event.stopPropagation();
+      void toggleTranscriptEditor(state);
+      return;
+    }
     if (!(event.ctrlKey || event.metaKey) || !event.altKey || event.shiftKey || event.isComposing ||
         !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    const views = state.visibleViews.length > 1 ? state.visibleViews : [];
+    if (!views.length) return;
     event.preventDefault();
     event.stopPropagation();
-    const i = MEETING_VIEWS.indexOf(resolveMeetingView(state));
-    const next = MEETING_VIEWS[(i + (event.key === "ArrowLeft" ? -1 : 1) + MEETING_VIEWS.length) % MEETING_VIEWS.length];
+    const i = Math.max(0, views.indexOf(resolveMeetingView(state)));
+    const next = views[(i + (event.key === "ArrowLeft" ? -1 : 1) + views.length) % views.length];
     setMeetingView(state, next);
-    root.querySelector(`[data-view="${next}"][role="tab"]`).focus();
+    root.querySelector(`[data-view="${next}"][role="tab"]`)?.focus();
   }, true);
   root.addEventListener("keydown", (event) => {
     if (resolveMeetingView(state) !== "transcript" || state.transcriptEditing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
       event.preventDefault();
       event.stopPropagation();
-      field("transcript-search").focus();
-      field("transcript-search").select();
+      openTranscriptSearch();
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" &&
         !event.target.closest('input, select, textarea, [contenteditable="true"]') &&
         visibleTranscript(state).length) {
@@ -842,11 +951,31 @@ function mountMeetingTab(plugin, tab) {
     openCurrentDoc(state);
   });
   root.querySelectorAll(".meeting-view-switcher [data-view]").forEach((button) => {
-    button.addEventListener("click", () => setMeetingView(state, button.dataset.view));
+    button.addEventListener("click", () => {
+      const target = button.dataset.view;
+      const current = resolveMeetingView(state);
+      if (target === "summary" && current === "summary") {
+        state.summaryPopoverOpen = !state.summaryPopoverOpen;
+        renderSummaryPopover(state);
+        renderViewSwitcher(state);
+        return;
+      }
+      if (target === "transcript" && current === "transcript" && !isLiveTranscript(state) &&
+          (state.transcriptEditing || state.transcript.length > 0)) {
+        void toggleTranscriptEditor(state);
+        return;
+      }
+      setMeetingView(state, target);
+    });
+    button.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openViewTabMenu(state, button.dataset.view, event);
+    });
     button.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      const tabs = Array.from(root.querySelectorAll(".meeting-view-switcher [data-view]"));
+      const tabs = Array.from(root.querySelectorAll(".meeting-view-switcher [data-view]")).filter((tabButton) => !tabButton.hidden);
+      if (tabs.length < 2) return;
       const index = tabs.indexOf(button);
       const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
         : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
@@ -871,6 +1000,14 @@ function mountMeetingTab(plugin, tab) {
   const markMaterialDirty = debounce(() => {
     if (state.destroyed) return;
     state.materialDirty = true;
+    const wysiwyg = state.protyle?.protyle?.wysiwyg?.element;
+    if (wysiwyg) {
+      const hasNotes = Boolean(wysiwyg.textContent.replace(/\u200b/g, "").trim());
+      if (hasNotes !== state.hasNotes) {
+        state.hasNotes = hasNotes;
+        renderViewSwitcher(state);
+      }
+    }
     if (resolveMeetingView(state) === "summary") {
       state.materialDirty = false;
       void safeRefreshMaterial(state);
@@ -893,6 +1030,7 @@ function mountMeetingTab(plugin, tab) {
       state.summaryTemplateId = state.meeting.summaryTemplate || "general";
       plugin.controller.selectMeeting(state.meeting);
       titleInput.value = state.meeting.title || "";
+      syncTitleHeight(titleInput);
       tab.tab?.updateTitle?.(state.meeting.title || "");
       if (!state.meeting.isMeeting) {
         showMessage("这篇文档没有会议属性，录音功能不可用", 6000, "error");
@@ -978,19 +1116,26 @@ function mountMeetingTab(plugin, tab) {
 }
 
 async function renameFromInput(state, input) {
-  const title = input.value.trim();
+  const title = input.value.replace(/[\r\n]+/g, " ").trim();
   if (!title) {
     input.value = state.meeting?.title || "";
+    syncTitleHeight(input);
     return;
   }
-  if (title === state.meeting?.title) return;
+  if (title === state.meeting?.title) {
+    syncTitleHeight(input);
+    return;
+  }
   try {
     const next = await state.controller.renameMeeting(state.docId, title);
     state.meeting.title = next;
+    input.value = next;
+    syncTitleHeight(input);
     state.materialDirty = true;
     state.tab.tab?.updateTitle?.(next);
   } catch (error) {
     input.value = state.meeting?.title || "";
+    syncTitleHeight(input);
     showMessage(`重命名失败：${error.message}`, 6000, "error");
   }
 }
@@ -1127,9 +1272,173 @@ function renderChrome(state, field, action) {
   field("speaker-level").hidden = !online;
   field("mic-level").value = phase === "recording" ? Math.min(1, Math.max(0, Number(snapshot.levels?.[0] || 0)) * 6) : 0;
   field("speaker-level").value = phase === "recording" ? Math.min(1, Math.max(0, Number(snapshot.levels?.[1] || 0)) * 6) : 0;
+  if (live) {
+    state.miniPlayerVisible = false;
+    if (!state.audio.paused) state.audio.pause();
+  }
+  renderDocMeta(state);
+  renderViewSwitcher(state);
   renderViewStatus(state);
+  updateMiniPlayer(state);
   renderHint(state, field);
   renderBanners(state);
+}
+
+function renderDocMeta(state) {
+  const host = state.root.querySelector('[data-field="doc-meta"]');
+  if (!host || !state.meeting) return;
+  const parts = [];
+  const when = state.meeting.firstRecordedAt || state.meeting.startedAt;
+  if (when) parts.push(formatDateTime(when));
+  const live = isLiveTranscript(state);
+  if (live) {
+    const mode = state.snapshot.online ? "线上会议" : "线下会议";
+    const status = state.snapshot.phase === "paused" ? "已暂停"
+      : state.snapshot.phase === "saving" ? "正在保存"
+        : state.snapshot.phase === "preparing" ? "正在准备" : "正在录音";
+    parts.push(mode, status);
+  } else {
+    const available = state.recordings.filter((item) => !item.deleted);
+    const totalSeconds = available.reduce((sum, item) => sum + (Number(item.seconds) || 0), 0);
+    if (totalSeconds > 0) parts.push(formatDuration(totalSeconds * 1000, { alwaysHours: totalSeconds >= 3600 }));
+    if (available.length > 1) parts.push(`${available.length} 段录音`);
+    const latest = state.summaries[0];
+    if (resolveMeetingView(state) === "summary" && latest) {
+      if (latest.generatedAt) parts.push(`生成于 ${formatClock(latest.generatedAt)}`);
+      if (latest.sources) parts.push(latest.sources);
+    }
+  }
+  rootSetText(host, parts.join(" · "));
+}
+
+function renderViewSwitcher(state) {
+  const switcher = state.root.querySelector(".meeting-view-switcher");
+  if (!switcher) return;
+  const current = resolveMeetingView(state);
+  const live = isLiveTranscript(state);
+  const available = state.recordings.filter((item) => !item.deleted);
+  const views = visibleMeetingViews({
+    live,
+    hasRecordings: available.length > 0,
+    hasTranscript: visibleTranscript(state).length > 0,
+    hasSummary: state.summaries.length > 0,
+    hasNotes: state.hasNotes,
+    summaryBusy: state.summaryGenerating || state.summarySaving,
+    summaryPending: Boolean(state.summaryError || state.summaryDraft),
+    currentView: current,
+  });
+  state.visibleViews = views;
+  switcher.hidden = views.length <= 1;
+
+  const summaryTab = switcher.querySelector('[data-view="summary"]');
+  const notesTab = switcher.querySelector('[data-view="notes"]');
+  const transcriptTab = switcher.querySelector('[data-view="transcript"]');
+  const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
+  const summaryActive = current === "summary";
+  const transcriptActive = current === "transcript";
+  const canEditTranscript = transcriptActive && !live && (state.transcriptEditing || state.transcript.length > 0);
+
+  if (summaryTab) {
+    summaryTab.hidden = !views.includes("summary");
+    summaryTab.classList.toggle("is-active", summaryActive);
+    summaryTab.setAttribute("aria-selected", String(summaryActive));
+    summaryTab.tabIndex = summaryActive ? 0 : -1;
+    summaryTab.setAttribute("aria-haspopup", summaryActive ? "dialog" : "false");
+    summaryTab.setAttribute("aria-expanded", summaryActive ? String(state.summaryPopoverOpen) : "false");
+    const sub = summaryTab.querySelector('[data-field="summary-tab-sub"]');
+    if (sub) rootSetText(sub, template?.name ? ` · ${template.name}` : "");
+    const suffix = summaryTab.querySelector('[data-field="summary-tab-suffix"]');
+    if (suffix) suffix.hidden = !summaryActive;
+    const iconHost = summaryTab.querySelector('[data-field="summary-tab-icon"]');
+    const busy = state.summaryGenerating || state.summarySaving;
+    if (iconHost && iconHost.dataset.kind !== (busy ? "busy" : "idle")) {
+      iconHost.dataset.kind = busy ? "busy" : "idle";
+      iconHost.innerHTML = busy ? ICON_SPINNER : icon("iconMeetingSparkle");
+    }
+    summaryTab.title = summaryActive ? "点击切换纪要模板、材料范围或重新生成" : "纪要";
+  }
+
+  if (notesTab) {
+    notesTab.hidden = !views.includes("notes");
+    const active = current === "notes";
+    notesTab.classList.toggle("is-active", active);
+    notesTab.setAttribute("aria-selected", String(active));
+    notesTab.tabIndex = active ? 0 : -1;
+    notesTab.title = "笔记";
+  }
+
+  if (transcriptTab) {
+    transcriptTab.hidden = !views.includes("transcript");
+    transcriptTab.classList.toggle("is-active", transcriptActive);
+    transcriptTab.classList.toggle("is-editing", transcriptActive && state.transcriptEditing);
+    transcriptTab.setAttribute("aria-selected", String(transcriptActive));
+    transcriptTab.tabIndex = transcriptActive ? 0 : -1;
+    const label = transcriptTab.querySelector('[data-field="transcript-tab-label"]');
+    if (label) rootSetText(label, state.transcriptEditing ? "完成编辑" : "转写");
+    const suffix = transcriptTab.querySelector('[data-field="transcript-tab-suffix"]');
+    if (suffix) {
+      suffix.hidden = !canEditTranscript;
+      const kind = state.transcriptEditing ? "done" : "edit";
+      if (suffix.dataset.kind !== kind) {
+        suffix.dataset.kind = kind;
+        suffix.innerHTML = icon(state.transcriptEditing ? "iconMeetingCheck" : "iconMeetingEdit");
+      }
+    }
+  }
+}
+
+function openViewTabMenu(state, view, event) {
+  const menu = new Menu("meeting-view-tab-menu");
+  if (view === "summary") {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制纪要",
+      disabled: !state.summaryContent.trim(),
+      click: () => void copyText(state.summaryContent.trim(), "纪要已复制"),
+    });
+    menu.addItem({
+      icon: "iconMeetingRefresh",
+      label: state.summaries.length ? "重新生成纪要" : "生成纪要",
+      disabled: state.summaryGenerating || state.summarySaving || !state.plugin.summaryTemplates.get(state.summaryTemplateId),
+      click: () => {
+        setMeetingView(state, "summary");
+        void generateSummary(state);
+      },
+    });
+  } else if (view === "transcript") {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制全部转写",
+      disabled: !visibleTranscript(state).length,
+      click: () => void copyTranscriptText(state),
+    });
+    if (!isLiveTranscript(state) && (state.transcriptEditing || state.transcript.length > 0)) {
+      menu.addItem({
+        icon: "iconMeetingEdit",
+        label: state.transcriptEditing ? "完成编辑" : "编辑转写",
+        click: () => {
+          if (resolveMeetingView(state) !== "transcript") setMeetingView(state, "transcript");
+          void toggleTranscriptEditor(state);
+        },
+      });
+    }
+  } else {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制会议内容",
+      click: () => openCopyMeeting(state),
+    });
+  }
+  menu.addSeparator();
+  menu.addItem({
+    icon: "iconMeetingOpen",
+    label: "在思源中编辑",
+    click: () => {
+      if (view === "notes") void api.openDoc(state.plugin.app, state.docId).catch((error) => showMessage(error.message, 5000, "error"));
+      else openChildDoc(state, view, view === "summary" ? state.summaryDocId : "");
+    },
+  });
+  menu.open({ x: event.clientX, y: event.clientY });
 }
 
 function rootSetText(node, text) {
@@ -1151,6 +1460,8 @@ function renderHint(state, field) {
     hint = snapshot.saveFailed
       ? "音频仍保存在本机，归档失败不会丢弃已录内容。"
       : "采集需要处理；已写入的部分不会丢弃。";
+  } else if (state.hotwordError) {
+    hint = `本场热词需要处理：${state.hotwordError}（可在「⋯ → 本场热词」调整）`;
   }
   rootSetText(field("hint"), hint);
 }
@@ -1300,6 +1611,13 @@ function registerMeetingEditors(state) {
 
 function setMeetingView(state, view) {
   if (!MEETING_VIEWS.includes(view)) return;
+  const previous = resolveMeetingView(state);
+  if (previous === "transcript" && view !== "transcript") {
+    state.miniPlayerVisible = !state.audio.paused && Boolean(state.audio.getAttribute("src")) && !isLiveTranscript(state);
+  } else if (view === "transcript") {
+    state.miniPlayerVisible = false;
+  }
+  if (view !== "summary") state.summaryPopoverOpen = false;
   state.ui.view = view;
   saveUiState(state.docId, state.ui);
   renderMeetingView(state);
@@ -1309,19 +1627,21 @@ function renderMeetingView(state) {
   if (state.destroyed) return;
   const view = resolveMeetingView(state);
   state.root.dataset.view = view;
-  if (view !== "transcript") state.audio.pause();
+  if (isLiveTranscript(state) && !state.audio.paused) {
+    state.audio.pause();
+    state.miniPlayerVisible = false;
+  }
+  if (view !== "summary") state.summaryPopoverOpen = false;
   const editor = state.root.querySelector(".meeting-editor");
   const summary = state.root.querySelector('[data-view-content="summary"]');
   const transcript = state.root.querySelector('[data-view-content="transcript"]');
   if (editor) editor.hidden = view !== "notes";
   if (summary) summary.hidden = view !== "summary";
   if (transcript) transcript.hidden = view !== "transcript";
-  state.root.querySelectorAll(".meeting-view-switcher [data-view]").forEach((button) => {
-    const selected = button.dataset.view === view;
-    button.classList.toggle("is-active", selected);
-    button.setAttribute("aria-selected", String(selected));
-    button.tabIndex = selected ? 0 : -1;
-  });
+  renderViewSwitcher(state);
+  renderSummaryPopover(state);
+  renderDocMeta(state);
+  updateMiniPlayer(state);
   if (view === "notes") {
     requestAnimationFrame(() => {
       try {
@@ -1345,17 +1665,12 @@ function renderMeetingView(state) {
 }
 
 function renderTranscriptView(state) {
-  const recordings = state.root.querySelector('[data-section="recordings"]');
   const transcript = state.root.querySelector('[data-section="transcript"]');
-  const active = state.snapshot.meeting?.id === state.docId &&
-    ["preparing", "recording", "paused", "saving"].includes(state.snapshot.phase);
+  const active = isLiveTranscript(state);
   const player = state.root.querySelector('[data-section="player"]');
   if (player) player.hidden = active || state.transcriptEditing;
-  if (recordings) {
-    recordings.hidden = active || state.transcriptEditing;
-    if (!active) renderRecordings(state, recordings);
-    else state.audio.pause();
-  }
+  if (!active && !state.transcriptEditing) renderRecordings(state);
+  else if (active && !state.audio.paused) state.audio.pause();
   if (transcript) renderTranscript(state, transcript);
   renderTranscriptTools(state);
   state.transcriptProtyle?.resize?.();
@@ -1375,6 +1690,7 @@ async function applySeekToMeeting(state, seek) {
     state.materialDirty = true;
   }
   state.selectedRecordingId = seek.recordingId;
+  state.miniPlayerVisible = false;
   state.ui.view = "transcript";
   saveUiState(state.docId, state.ui);
   renderMeetingView(state);
@@ -1404,8 +1720,9 @@ async function refreshRecordings(state) {
   ) {
     state.selectedRecordingId = available[available.length - 1]?.recordingId || "";
   }
-  const section = state.root.querySelector('[data-section="recordings"]');
-  if (section && !isLiveTranscript(state) && !state.transcriptEditing) renderRecordings(state, section);
+  if (!isLiveTranscript(state) && !state.transcriptEditing) renderRecordings(state);
+  renderDocMeta(state);
+  renderViewSwitcher(state);
   renderViewStatus(state);
 }
 
@@ -1414,6 +1731,8 @@ async function refreshTranscript(state) {
   state.transcript = segments;
   const section = state.root.querySelector('[data-section="transcript"]');
   if (section && resolveMeetingView(state) === "transcript" && !state.transcriptEditing) renderTranscript(state, section);
+  if (state.player?.recording) updatePlayerSegmentAction(state, state.player.recording);
+  renderViewSwitcher(state);
   renderViewStatus(state);
 }
 
@@ -1448,6 +1767,7 @@ async function refreshMaterial(state) {
     meetingStore.readBodyMarkdown(state.docId), meetingStore.readTranscript(state.meeting),
   ]);
   if (state.destroyed) return;
+  state.hasNotes = Boolean(String(notes || "").trim());
   state.transcript = segments;
   const selected = state.summarySelectedIds
     ? new Set(state.summarySelectedIds)
@@ -1484,6 +1804,7 @@ async function refreshMaterial(state) {
     onlyNotes: state.summaryOnlyNotes,
   });
   state.materialDirty = false;
+  renderViewSwitcher(state);
   renderSummary(state);
 }
 
@@ -1503,14 +1824,15 @@ async function refreshAfterSave(state) {
   }
 }
 
-function renderRecordings(state, section = state.root.querySelector('[data-section="recordings"]')) {
-  if (!section) return;
+function renderRecordings(state) {
   const playerSection = state.root.querySelector('[data-section="player"]');
   const available = state.recordings.filter((recording) => !recording.deleted);
   const selected = available.find((item) => item.recordingId === state.selectedRecordingId);
   const previous = state.player?.recording;
-  const recreate = selected?.recordingId !== previous?.recordingId || selected?.assetPath !== previous?.assetPath ||
-    selected?.peaksStale !== previous?.peaksStale || selected?.seconds !== previous?.seconds;
+  const multi = available.length > 1;
+  const recreate = !selected || selected.recordingId !== previous?.recordingId || selected.assetPath !== previous?.assetPath ||
+    selected.peaksStale !== previous?.peaksStale || selected.seconds !== previous?.seconds ||
+    Boolean(state.player?.multi) !== multi;
   if (recreate) {
     state.waveObserver?.disconnect();
     state.player?.stopScan?.();
@@ -1518,186 +1840,155 @@ function renderRecordings(state, section = state.root.querySelector('[data-secti
     state.player = null;
     playerSection?.replaceChildren();
   }
-  section.replaceChildren();
 
   if (!selected && state.audio.dataset.recordingId) {
     state.audio.pause();
     state.audio.removeAttribute("src");
     delete state.audio.dataset.recordingId;
     state.audio.load();
+    state.miniPlayerVisible = false;
+    updateMiniPlayer(state);
   }
-  if (!available.length) return;
+  if (!available.length || !selected) return;
 
-  const multi = available.length > 1;
-  const list = h("div", multi ? "meeting-segments" : "meeting-segments is-single");
-  for (const recording of available) {
-    list.append(segmentCard(state, recording, multi));
-  }
-  section.append(list);
-
-  if (multi && selected) {
-    const bar = h("div", "meeting-segment-bar");
-    bar.dataset.recordingId = selected.recordingId;
-    const label = h("span", "meeting-segment-bar__label", `当前段：${recordingTitle(selected.index)} · ${recordingRange(selected)}`);
-    const actions = buildSegmentActions(state, selected);
-    bar.append(label, actions);
-    section.append(bar);
-    const selectedCard = Array.from(list.children).find((item) => item.dataset.recordingId === selected.recordingId);
-    if (selectedCard) updateSegmentTask(state, selected, selectedCard, bar);
-  }
-
-  if (selected && playerSection && !isLiveTranscript(state) && !state.transcriptEditing) {
-    if (!state.player) playerSection.append(playerView(state, selected));
+  if (playerSection && !isLiveTranscript(state) && !state.transcriptEditing) {
+    if (!state.player) playerSection.append(playerView(state, selected, available));
     const player = state.player;
-    player.title.hidden = true;
-    if (player.recording !== selected) {
-      player.recording = selected;
+    player.recording = selected;
+    player.available = available;
+    updatePlayerSegmentAction(state, selected);
+    if (player.recording !== previous) {
       layoutWaveform(state);
       updatePlayer(state);
     }
   }
 }
 
-function updateSegmentTask(state, recording, card, actionsHost = card) {
-  const task = transcriptionTask(state, recording);
-  const status = task.status;
-  card.dataset.state = status || "idle";
-  card.dataset.phase = task.phase || "idle";
-  const badge = card.querySelector(".meeting-segment__badge");
-  if (badge) {
-    badge.className = `meeting-segment__badge status-${status || "none"}`;
-    rootSetText(badge, statusLabel(status, task.phase));
-    badge.title = task.error;
+async function discardTranscriptionTask(state, recording) {
+  if (!await confirmDialog("放弃本次识别结果", "保留现有转写，清理本次任务及云端临时录音。", "放弃结果", { danger: true })) return;
+  try {
+    await state.plugin.transcription.discard(state.meeting, recording);
+    renderRecordings(state);
+    renderTranscriptionFeedback(state, recording.recordingId);
+  } catch (error) {
+    showMessage(error.message, 6000, "error");
   }
-  const host = actionsHost || card;
-  const button = host.querySelector('[data-action="transcribe"]');
-  if (!button) return;
+}
+
+async function deleteRecordingAction(state, recording) {
+  let edited;
+  try {
+    const { segments } = await meetingStore.readTranscript(state.meeting);
+    const hasText = segments.some((segment) => segment.recordingId === recording.recordingId);
+    edited = hasText && (!recording.transcriptionFingerprint ||
+      await meetingStore.transcriptFingerprint(state.meeting, recording.recordingId) !== recording.transcriptionFingerprint);
+  } catch (error) {
+    showMessage(`读取转写失败：${error.message}`, 6000, "error");
+    return;
+  }
+  const warning = edited ? "这段转写含人工修改，勾选同时删除会丢失这些文字。" : "取消勾选可保留已有转写文字。";
+  const choice = await confirmDialog("删除录音", `删除这段录音及其附件后无法回听。${warning}`, "删除录音", { danger: true, option: "同时删除这段录音的转写文字" });
+  if (!choice) return;
+  if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
+      (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
+    showMessage("请先完成录音和转写任务", 6000, "error");
+    return;
+  }
+  try {
+    await meetingStore.deleteRecording(state.meeting, recording.recordingId, { deleteTranscript: choice.checked });
+    await refreshRecordings(state);
+    await refreshTranscript(state);
+    showMessage(choice.checked ? "录音及转写文字已删除" : "录音已删除，转写文字已保留");
+  } catch (error) {
+    showMessage(error.message, 6000, "error");
+  }
+}
+
+function updatePlayerSegmentAction(state, recording) {
+  const player = state.player;
+  if (!player || player.recording?.recordingId !== recording.recordingId) return;
+  const task = transcriptionTask(state, recording);
   const taskPending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
   const running = task.running;
+  const configured = state.plugin.transcription.isConfigured();
   const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
-  button.textContent = running ? `${statusLabel("processing", task.phase)}…`
-    : hasText || status === "done" ? "重新识别整段" : "识别整段";
-  button.disabled = running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed);
-  button.setAttribute("aria-busy", String(running));
-  const resume = host.querySelector('[data-action="resume-task"]');
-  resume.hidden = !taskPending || taskPending.retired;
-  resume.disabled = running;
-  if (taskPending) rootSetText(resume, taskPending.saved ? "重试清理云端录音" : taskPending.failed ? "清理失败任务" : "继续原任务");
-  const discard = host.querySelector('[data-action="discard-task"]');
-  discard.hidden = !taskPending?.canDiscard || taskPending.saved || taskPending.failed;
-  discard.disabled = running;
-  const remove = host.querySelector(".meeting-delete-recording");
-  if (remove) {
-    remove.disabled = running || Boolean(taskPending) || (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy());
-    remove.title = remove.disabled ? "请先完成录音和转写任务" : "删除录音，可选择同时删除转写文字";
-  }
-}
-
-function buildSegmentActions(state, recording) {
-  const actions = h("div", "meeting-segment__actions");
-  const button = h("button", "meeting-btn meeting-btn--small");
-  button.type = "button";
-  button.dataset.action = "transcribe";
-  button.title = `${recordingTitle(recording.index)}：识别整段后替换该段转写`;
-  button.onclick = (event) => {
-    event.stopPropagation();
-    void startTranscription(state, recording);
-  };
-  const resume = h("button", "meeting-btn meeting-btn--small");
-  resume.type = "button";
-  resume.dataset.action = "resume-task";
-  resume.onclick = () => void continueTranscription(state, recording);
-  const discard = h("button", "meeting-link", "保留现有文字，放弃本次结果");
-  discard.type = "button";
-  discard.dataset.action = "discard-task";
-  discard.onclick = async () => {
-    if (!await confirmDialog("放弃本次识别结果", "保留现有转写，清理本次任务及云端临时录音。", "放弃结果", { danger: true })) return;
-    try { await state.plugin.transcription.discard(state.meeting, recording); renderRecordings(state); }
-    catch (error) { showMessage(error.message, 6000, "error"); }
-  };
-  actions.append(resume, discard, button);
-  if (recording.assetPath && !recording.deleted) {
-    const remove = h("button", "meeting-link meeting-delete-recording", "删除录音");
-    remove.type = "button";
-    remove.onclick = async () => {
-      let edited;
-      try {
-        const { segments } = await meetingStore.readTranscript(state.meeting);
-        const hasText = segments.some((segment) => segment.recordingId === recording.recordingId);
-        edited = hasText && (!recording.transcriptionFingerprint ||
-          await meetingStore.transcriptFingerprint(state.meeting, recording.recordingId) !== recording.transcriptionFingerprint);
-      } catch (error) {
-        showMessage(`读取转写失败：${error.message}`, 6000, "error");
-        return;
-      }
-      const warning = edited ? "这段转写含人工修改，勾选同时删除会丢失这些文字。" : "取消勾选可保留已有转写文字。";
-      const choice = await confirmDialog("删除录音", `删除这段录音及其附件后无法回听。${warning}`, "删除录音", { danger: true, option: "同时删除这段录音的转写文字" });
-      if (!choice) return;
-      if (state.plugin.transcription.isRunning(recording.recordingId) || state.plugin.transcription.pendingFor(state.docId, recording.recordingId) ||
-          (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy())) {
-        showMessage("请先完成录音和转写任务", 6000, "error");
-        return;
-      }
-      remove.disabled = true;
-      try {
-        await meetingStore.deleteRecording(state.meeting, recording.recordingId, { deleteTranscript: choice.checked });
-        await refreshRecordings(state);
-        await refreshTranscript(state);
-        showMessage(choice.checked ? "录音及转写文字已删除" : "录音已删除，转写文字已保留");
-      } catch (error) { remove.disabled = false; showMessage(error.message, 6000, "error"); }
-    };
-    actions.append(remove);
-  }
-  return actions;
-}
-
-function segmentCard(state, recording, selectable) {
-  const card = h("div", selectable ? "meeting-segment" : "meeting-segment is-single");
-  card.dataset.recordingId = recording.recordingId;
-  card.classList.toggle("is-selected", selectable && recording.recordingId === state.selectedRecordingId);
-  const selectButton = h(selectable ? "button" : "div", "meeting-segment__select");
-  if (selectable) {
-    selectButton.type = "button";
-    selectButton.setAttribute("aria-pressed", String(recording.recordingId === state.selectedRecordingId));
-  }
-  const top = h("span", "meeting-segment__top");
-  const title = h("span", "meeting-segment__title", recordingTitle(recording.index));
-  const badge = h("span", "meeting-segment__badge");
-  top.append(title, badge);
-  if (selectable && recording.recordingId === state.selectedRecordingId) top.append(h("span", "meeting-segment__current", "当前选中"));
-
-  const meta = h(
-    "span",
-    "meeting-segment__meta",
-    `${recordingRange(recording)} · ` + formatDuration(Number(recording.seconds || 0) * 1000, {
-      alwaysHours: Number(recording.seconds || 0) >= 3600,
-    }),
+  const hasGaps = Boolean(recording.gaps?.length && configured);
+  const needsRecognition = Boolean(recording.assetPath) && (
+    running ||
+    Boolean(taskPending && !taskPending.retired) ||
+    ["failed", "incomplete"].includes(task.status) ||
+    hasGaps ||
+    (!hasText && task.status !== "done")
   );
-  selectButton.title = `${recordingTitle(recording.index)} · ${recordingRange(recording)}`;
-  if (recording.interrupted) {
-    meta.append(h("span", "meeting-segment__notice", "中断后恢复"));
-  }
-  if (recording.gaps?.length && state.plugin.transcription.isConfigured()) {
-    const gaps = h("span", "meeting-segment__notice", "部分未转写");
-    gaps.title = `尚未转写：${recording.gaps.map((gap) => `${formatDuration(gap.startMs)}–${formatDuration(gap.endMs)}`).join("、")}`;
-    meta.append(gaps);
-  }
-  if (!recording.assetPath) {
-    const warning = h("span", "meeting-segment__warn", recording.deleted ? "录音已删除" : "未归档");
-    meta.append(warning);
+
+  const actionButton = player.actionButton;
+  if (actionButton) {
+    actionButton.hidden = !needsRecognition;
+    actionButton.setAttribute("aria-busy", String(running));
+    if (running) {
+      actionButton.className = "meeting-btn meeting-btn--small meeting-player__action";
+      actionButton.textContent = `${statusLabel("processing", task.phase)}…`;
+      actionButton.disabled = true;
+      actionButton.onclick = null;
+    } else if (taskPending && !taskPending.retired) {
+      actionButton.className = "meeting-btn meeting-btn--small meeting-btn--attention meeting-player__action";
+      actionButton.textContent = taskPending.saved ? "重试清理" : taskPending.failed ? "清理失败任务" : "继续原任务";
+      actionButton.disabled = false;
+      actionButton.onclick = () => void continueTranscription(state, recording);
+    } else if (needsRecognition) {
+      const failed = ["failed", "incomplete"].includes(task.status);
+      actionButton.className = `meeting-btn meeting-btn--small ${failed ? "meeting-btn--attention" : "meeting-btn--primary"} meeting-player__action`;
+      actionButton.textContent = failed ? "重试识别" : hasGaps ? "识别整段" : "识别整段";
+      actionButton.disabled = false;
+      actionButton.onclick = () => void startTranscription(state, recording);
+    }
   }
 
-  selectButton.append(top, meta);
-  card.append(selectButton);
-  if (!selectable) {
-    card.append(buildSegmentActions(state, recording));
+  if (player.segmentTrigger) {
+    const available = state.recordings.filter((item) => !item.deleted);
+    const hasAnyAttention = available.some((item) => {
+      const itemTask = transcriptionTask(state, item);
+      return itemTask.running || ["failed", "incomplete"].includes(itemTask.status) || Boolean(item.gaps?.length && configured);
+    });
+    player.segmentTrigger.dataset.attention = String(hasAnyAttention);
+    const range = recordingRange(recording);
+    player.segmentTrigger.title = `${recordingTitle(recording.index)} · ${range}（点击切换录音段）`;
+    const label = player.segmentTrigger.querySelector('[data-field="segment-label"]');
+    if (label) rootSetText(label, `${recordingTitle(recording.index)} · ${formatDuration(Number(recording.seconds || 0) * 1000)}`);
   }
-  updateSegmentTask(state, recording, card);
-  if (selectable) selectButton.onclick = () => {
-    state.selectedRecordingId = recording.recordingId;
-    renderRecordings(state);
-  };
-  return card;
+
+  if (player.searchButton) {
+    player.searchButton.hidden = !visibleTranscript(state).length;
+    player.searchButton.classList.toggle("is-active", state.transcriptSearchOpen);
+  }
+}
+
+function openSegmentPicker(state, anchor) {
+  const available = state.recordings.filter((item) => !item.deleted);
+  if (available.length < 2) return;
+  const configured = state.plugin.transcription.isConfigured();
+  const menu = new Menu("meeting-segment-picker");
+  for (const recording of available) {
+    const task = transcriptionTask(state, recording);
+    const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
+    const stateNote = task.running ? `${statusLabel("processing", task.phase)}…`
+      : task.status === "failed" ? "识别失败"
+        : recording.gaps?.length && configured ? "部分未转写"
+          : hasText || task.status === "done" ? "已转写" : "未转写";
+    const duration = formatDuration(Number(recording.seconds || 0) * 1000, {
+      alwaysHours: Number(recording.seconds || 0) >= 3600,
+    });
+    menu.addItem({
+      icon: recording.recordingId === state.selectedRecordingId ? "iconMeetingCheck" : "",
+      label: `${escapeHtml(recordingTitle(recording.index))} · ${escapeHtml(recordingRange(recording))} · ${duration} · ${stateNote}`,
+      click: () => {
+        state.selectedRecordingId = recording.recordingId;
+        renderRecordings(state);
+      },
+    });
+  }
+  const rect = anchor.getBoundingClientRect();
+  menu.open({ x: Math.round(rect.left), y: Math.round(rect.bottom + 4) });
 }
 
 async function continueTranscription(state, recording) {
@@ -1745,11 +2036,10 @@ async function startTranscription(state, recording) {
   }
 }
 
-function playerView(state, recording) {
+function playerView(state, recording, available = []) {
+  const multi = available.length > 1;
   const wrapper = h("div", "meeting-player");
   wrapper.dataset.recordingId = recording.recordingId;
-  const title = h("div", "meeting-player__title");
-  wrapper.append(title);
   if (state.audio.dataset.recordingId !== recording.recordingId || state.audio.dataset.assetPath !== recording.assetPath) {
     try {
       state.audio.pause();
@@ -1772,6 +2062,15 @@ function playerView(state, recording) {
   state.peaks = cacheable ? state.controller.readPeaks(recording) : null;
 
   const row = h("div", "meeting-player__row");
+  let segmentTrigger = null;
+  if (multi) {
+    segmentTrigger = h("button", "meeting-player__segment");
+    segmentTrigger.type = "button";
+    segmentTrigger.setAttribute("aria-haspopup", "menu");
+    segmentTrigger.innerHTML = `<span data-field="segment-label"></span>${icon("iconMeetingChevron")}`;
+    segmentTrigger.onclick = () => openSegmentPicker(state, segmentTrigger);
+    row.append(segmentTrigger);
+  }
   const play = h("button", "meeting-player__play");
   play.type = "button";
   play.setAttribute("aria-label", "播放录音");
@@ -1846,7 +2145,26 @@ function playerView(state, recording) {
     state.playbackRate = Number(rate.value);
     state.audio.playbackRate = state.playbackRate;
   };
-  meta.append(times, rate);
+  const actionButton = h("button", "meeting-btn meeting-btn--small meeting-player__action");
+  actionButton.type = "button";
+  actionButton.hidden = true;
+  const searchButton = h("button", "meeting-icon-btn meeting-player__icon");
+  searchButton.type = "button";
+  searchButton.innerHTML = icon("iconMeetingSearch");
+  searchButton.setAttribute("aria-label", "搜索转写内容");
+  searchButton.title = "搜索转写（Ctrl/Cmd+F）";
+  searchButton.onclick = () => state.toggleTranscriptSearch?.();
+  const moreButton = h("button", "meeting-icon-btn meeting-player__icon");
+  moreButton.type = "button";
+  moreButton.innerHTML = icon("iconMeetingMore");
+  moreButton.setAttribute("aria-label", "当前录音操作");
+  moreButton.setAttribute("aria-haspopup", "menu");
+  moreButton.title = "当前录音操作";
+  moreButton.onclick = (event) => {
+    const rect = moreButton.getBoundingClientRect();
+    openPlayerMenu(state, { clientX: Math.round(rect.right), clientY: Math.round(rect.bottom + 4) }, state.player?.recording || recording);
+  };
+  meta.append(times, rate, actionButton, searchButton, moreButton);
   row.append(meta);
   const frequency = h("canvas", "meeting-player__spectrum");
   frequency.setAttribute("aria-hidden", "true");
@@ -1854,7 +2172,7 @@ function playerView(state, recording) {
   controls.append(row, frequency);
   wrapper.append(controls);
   const spectrumView = spectrum(frequency, state.meter.read, 8);
-  state.player = { bars: [], split, spectrumView, frequency, play, canvas, title, times, marks, recording, seek, cursor };
+  state.player = { bars: [], split, multi, spectrumView, frequency, play, canvas, times, marks, recording, seek, cursor, segmentTrigger, actionButton, searchButton, moreButton };
   function scanVisibleImport() {
     if (state.peaks || state.player.stopScan || recording.source !== "import" || !recording.assetPath || !canvas.clientWidth) return;
     state.player.stopScan = scanImport(state.audio.src, (peaks, complete) => {
@@ -1868,7 +2186,7 @@ function playerView(state, recording) {
   }
   wrapper.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    openPlayerMenu(state, event, recording);
+    openPlayerMenu(state, event, state.player?.recording || recording);
   });
 
   requestAnimationFrame(() => {
@@ -1887,15 +2205,23 @@ function playerView(state, recording) {
 
 function openPlayerMenu(state, event, recording) {
   const menu = new Menu("meeting-player-menu");
+  const task = transcriptionTask(state, recording);
+  const taskPending = state.plugin.transcription.pendingFor?.(state.docId, recording.recordingId);
+  const running = task.running;
+  const hasText = state.transcript.some((item) => !item.notice && item.recordingId === recording.recordingId);
   menu.addItem({
+    icon: state.audio.paused ? "iconMeetingPlay" : "iconMeetingPause",
     label: state.audio.paused ? "播放" : "暂停",
+    disabled: !state.audio.getAttribute("src"),
     click: () => {
-      if (state.audio.paused) void state.audio.play();
+      if (state.audio.paused) void playAudio(state);
       else state.audio.pause();
     },
   });
   menu.addItem({
+    icon: "iconMeetingStop",
     label: "停止",
+    disabled: !state.audio.getAttribute("src"),
     click: () => {
       state.audio.pause();
       state.audio.currentTime = 0;
@@ -1903,8 +2229,39 @@ function openPlayerMenu(state, event, recording) {
     },
   });
   menu.addSeparator();
+  if (taskPending && !taskPending.retired) {
+    menu.addItem({
+      icon: "iconMeetingRefresh",
+      label: taskPending.saved ? "重试清理云端录音" : taskPending.failed ? "清理失败任务" : "继续原任务",
+      disabled: running,
+      click: () => void continueTranscription(state, recording),
+    });
+    if (taskPending.canDiscard && !taskPending.saved && !taskPending.failed) {
+      menu.addItem({
+        label: "保留现有文字，放弃本次结果",
+        disabled: running,
+        click: () => void discardTranscriptionTask(state, recording),
+      });
+    }
+  }
   menu.addItem({
+    icon: "iconMeetingTranscript",
+    label: hasText || task.status === "done" ? "重新识别整段" : "识别整段",
+    disabled: running || !recording.assetPath || Boolean(taskPending && !taskPending.saved && !taskPending.failed),
+    click: () => void startTranscription(state, recording),
+  });
+  if (visibleTranscript(state).length) {
+    menu.addItem({
+      icon: "iconMeetingCopy",
+      label: "复制全部转写",
+      click: () => void copyTranscriptText(state),
+    });
+  }
+  menu.addSeparator();
+  menu.addItem({
+    icon: "iconMeetingFolder",
     label: "在文件夹中显示",
+    disabled: !recording.assetPath,
     click: () => {
       void api
         .resolveAssetPath(recording.assetPath)
@@ -1916,6 +2273,16 @@ function openPlayerMenu(state, event, recording) {
         .catch((error) => showMessage(error.message, 5000, "error"));
     },
   });
+  if (recording.assetPath && !recording.deleted) {
+    const busy = running || Boolean(taskPending) ||
+      (state.snapshot?.recordingId === recording.recordingId && state.plugin.controller.isBusy());
+    menu.addItem({
+      icon: "iconMeetingClose",
+      label: "删除录音…",
+      disabled: busy,
+      click: () => void deleteRecordingAction(state, recording),
+    });
+  }
   menu.open({ x: event.clientX, y: event.clientY });
 }
 
@@ -2004,6 +2371,7 @@ function drawWaveform(state, progress) {
 }
 
 function updatePlayer(state, seeking = false) {
+  updateMiniPlayer(state);
   const player = state.player;
   if (!player) return;
   const total = Number.isFinite(state.audio.duration) && state.audio.duration > 0
@@ -2030,6 +2398,40 @@ function updatePlayer(state, seeking = false) {
   player.seek.setAttribute("aria-valuetext", `${formatDuration(current * 1000)} / ${formatDuration(total * 1000)}`);
   drawWaveform(state, progress);
   updatePlaybackTranscript(state, seeking);
+}
+
+function updateMiniPlayer(state) {
+  const bar = state.root.querySelector('[data-field="mini-player"]');
+  if (!bar) return;
+  const visible = state.miniPlayerVisible && resolveMeetingView(state) !== "transcript" &&
+    !isLiveTranscript(state) && Boolean(state.audio.getAttribute("src"));
+  bar.hidden = !visible;
+  if (!visible) return;
+  const playing = !state.audio.paused;
+  bar.dataset.playing = String(playing);
+  const toggle = bar.querySelector('[data-action="mini-toggle"]');
+  if (toggle && toggle.dataset.playing !== String(playing)) {
+    toggle.dataset.playing = String(playing);
+    toggle.innerHTML = icon(playing ? "iconMeetingPause" : "iconMeetingPlay");
+    toggle.setAttribute("aria-label", playing ? "暂停回听" : "继续回听");
+    toggle.title = playing ? "暂停回听" : "继续回听";
+  }
+  const available = state.recordings.filter((item) => !item.deleted);
+  const currentRec = available.find((item) => item.recordingId === state.audio.dataset.recordingId);
+  const label = bar.querySelector('[data-field="mini-label"]');
+  if (label) {
+    label.hidden = available.length <= 1 || !currentRec;
+    if (currentRec) rootSetText(label, recordingTitle(currentRec.index));
+  }
+  const total = Number.isFinite(state.audio.duration) && state.audio.duration > 0
+    ? state.audio.duration
+    : Number(currentRec?.seconds || 0);
+  const current = Number(state.audio.currentTime || 0);
+  const withHours = total >= 3600;
+  const times = bar.querySelector('[data-field="mini-times"]');
+  if (times) {
+    rootSetText(times, `${formatDuration(current * 1000, { alwaysHours: withHours })} / ${formatDuration(total * 1000, { alwaysHours: withHours })}`);
+  }
 }
 
 async function playAudio(state) {
@@ -2062,8 +2464,19 @@ function renderViewStatus(state) {
         state.recordings.some((recording) => recording.transcriptionIssue !== "configuration-required" && recording.gaps?.length) ? "failed"
         : current ? transcriptionTask(state, current).status || "idle" : "idle";
   button.dataset.state = status;
-  button.title = status === "failed" ? "转写需要查看" : status === "processing" ? "正在处理转写" : status === "connecting" ? "正在连接转写服务" : status === "recording" ? "实时转写" : status === "off" ? "本段录音未进行实时转写" : status === "paused" ? "实时转写已暂停" : "转写";
-  button.setAttribute("aria-label", button.title);
+  const active = resolveMeetingView(state) === "transcript";
+  const canEdit = active && !isLiveTranscript(state) && (state.transcriptEditing || state.transcript.length > 0);
+  const label = status === "failed" ? "转写需要查看" : status === "processing" ? "正在处理转写" : status === "connecting" ? "正在连接转写服务" : status === "recording" ? "实时转写" : status === "off" ? "本段录音未进行实时转写" : status === "paused" ? "实时转写已暂停" : "转写";
+  button.title = canEdit ? (state.transcriptEditing ? "点击完成转写编辑（Esc）" : "点击原地编辑转写") : label;
+  button.setAttribute("aria-label", label);
+  const iconHost = button.querySelector('[data-field="transcript-tab-icon"]');
+  if (iconHost) {
+    const kind = status === "processing" ? "busy" : "wave";
+    if (iconHost.dataset.kind !== kind) {
+      iconHost.dataset.kind = kind;
+      iconHost.innerHTML = kind === "busy" ? ICON_SPINNER : icon("iconMeetingWave");
+    }
+  }
 }
 
 function visibleTranscript(state) {
@@ -2078,36 +2491,24 @@ function renderTranscriptTools(state) {
   state.root.querySelector('[data-field="transcript-reader"]').hidden = editing;
   state.root.querySelector('[data-field="transcript-editor"]').hidden = !editing;
   state.root.querySelector('[data-section="player"]').hidden = editing || live;
-  const searchField = state.root.querySelector('[data-field="transcript-search"]');
   const noSearch = editing || !visible.length;
+  if (noSearch) state.transcriptSearchOpen = false;
   const search = Boolean(state.transcriptQuery.trim());
-  searchField.disabled = noSearch;
-  searchField.parentElement.hidden = noSearch;
-  find("follow").hidden = noSearch;
-  find("copy-transcript").hidden = noSearch;
+  const findBar = state.root.querySelector('[data-field="transcript-find"]');
+  if (findBar) findBar.hidden = noSearch || (!state.transcriptSearchOpen && !search);
+  const searchField = state.root.querySelector('[data-field="transcript-search"]');
+  if (searchField) searchField.disabled = noSearch;
   find("previous-match").hidden = noSearch || !search;
   find("next-match").hidden = noSearch || !search;
   state.root.querySelector('[data-field="search-count"]').hidden = noSearch || !search;
-  const countEl = state.root.querySelector('[data-field="transcript-count"]');
-  countEl.hidden = !visible.length;
-  rootSetText(countEl, String(visible.length));
-  const edit = find("edit-transcript");
-  edit.hidden = !editing && !state.transcript.length;
-  edit.textContent = editing ? "完成编辑" : "编辑转写";
-  edit.classList.toggle("meeting-btn--primary", editing);
-  edit.setAttribute("aria-pressed", String(editing));
-  edit.disabled = !editing && !state.transcript.length;
   const count = state.transcriptMatches.length;
   state.root.querySelector('[data-field="search-count"]').textContent = search ? `${count ? state.activeMatch + 1 : 0} / ${count}` : "";
   find("previous-match").disabled = find("next-match").disabled = editing || !count;
-  const follow = find("follow");
-  follow.textContent = live ? "跟随最新" : "跟随播放";
-  follow.setAttribute("aria-pressed", String(live ? state.followLive : state.followPlayback));
   const back = find("return-current");
   back.hidden = noSearch || search || (live ? state.followLive : state.followPlayback || !state.audio.getAttribute("src"));
   back.textContent = live ? "回到最新" : "回到当前播放";
-  follow.disabled = editing || search;
-  follow.title = search ? "清空搜索后可跟随" : live ? "向上阅读会暂停跟随，点击可恢复" : "播放时跟随当前段落，向上阅读会暂停跟随";
+  if (state.player?.recording) updatePlayerSegmentAction(state, state.player.recording);
+  renderViewSwitcher(state);
 }
 
 function scrollTranscriptTo(state, top) {
@@ -2161,10 +2562,11 @@ function navigateTranscriptMatch(state, direction) {
 }
 
 async function toggleTranscriptEditor(state) {
-  const button = state.root.querySelector('[data-action="edit-transcript"]');
-  button.disabled = true;
+  if (state.transcriptToggling) return;
+  state.transcriptToggling = true;
   try {
     if (state.transcriptEditing) {
+      await state.transcriptProtyle?.flushPendingTransactions?.();
       await refreshTranscript(state);
       state.transcriptEditing = false;
       state.materialDirty = true;
@@ -2172,6 +2574,7 @@ async function toggleTranscriptEditor(state) {
       const blockId = await meetingStore.ensureTranscriptDoc(state.meeting);
       if (state.destroyed) return;
       state.audio.pause();
+      state.miniPlayerVisible = false;
       state.transcriptEditing = true;
       if (!state.transcriptProtyle) {
         state.transcriptProtyle = new Protyle(state.plugin.app, state.root.querySelector('[data-field="transcript-editor"]'), {
@@ -2185,6 +2588,7 @@ async function toggleTranscriptEditor(state) {
   } catch (error) {
     showMessage(`切换转写编辑失败：${error.message}`, 5000, "error");
   } finally {
+    state.transcriptToggling = false;
     renderTranscriptTools(state);
   }
 }
@@ -2304,7 +2708,7 @@ function renderTranscript(state, section = state.root.querySelector('[data-secti
         "尚无转写",
         processing ? "完成后，转写文字会显示在这里。"
           : !state.recordings.length ? "开始录音后，转写文字会显示在这里。"
-          : configured ? "点击录音段上的「识别整段」。" : "录音保存后，可在这里回听和转写。",
+          : configured ? "点击播放条上的「识别整段」。" : "录音保存后，可在这里回听和转写。",
       ),
     );
     renderTranscriptTools(state);
@@ -2501,6 +2905,80 @@ function renameTranscriptSpeaker(state, segment) {
   input.select();
 }
 
+function renderSummaryPopover(state) {
+  const host = state.root.querySelector('[data-field="summary-popover"]');
+  if (!host) return;
+  const open = Boolean(state.summaryPopoverOpen && resolveMeetingView(state) === "summary");
+  host.hidden = !open;
+  if (!open) {
+    host.replaceChildren();
+    return;
+  }
+  host.replaceChildren();
+  const busy = Boolean(state.summaryGenerating || state.summarySaving || state.summaryTemplateSaving);
+  const templates = state.plugin.summaryTemplates.list();
+  const selectedTemplate = state.plugin.summaryTemplates.get(state.summaryTemplateId);
+
+  const tplSection = h("div", "meeting-summary-popover__section");
+  tplSection.append(h("div", "meeting-summary-popover__title", "纪要模板"));
+  if (!selectedTemplate) {
+    tplSection.append(h("p", "meeting-summary-popover__warn", "当前模板已不可用，请重新选择"));
+  }
+  for (const item of templates) {
+    const btn = h("button", "meeting-summary-popover__item");
+    btn.type = "button";
+    const active = item.id === state.summaryTemplateId;
+    btn.classList.toggle("is-selected", active);
+    btn.disabled = busy;
+    btn.append(h("span", "", item.name));
+    if (active) btn.insertAdjacentHTML("beforeend", icon("iconMeetingCheck"));
+    btn.onclick = () => void selectSummaryTemplate(state, item.id).catch(() => {});
+    tplSection.append(btn);
+  }
+  const manage = h("button", "meeting-summary-popover__item meeting-summary-popover__manage", "管理模板…");
+  manage.type = "button";
+  manage.disabled = busy;
+  manage.onclick = () => {
+    state.summaryPopoverOpen = false;
+    renderSummaryPopover(state);
+    renderViewSwitcher(state);
+    openTemplateManager({
+      store: state.plugin.summaryTemplates,
+      selectedId: state.summaryTemplateId,
+      onUse: (id) => {
+        if (state.destroyed) return;
+        if (state.summaryGenerating || state.summarySaving) throw new Error("纪要正在生成或保存，请完成后再选择模板。");
+        return selectSummaryTemplate(state, id);
+      },
+      confirm: confirmDialog,
+    });
+  };
+  tplSection.append(manage);
+  host.append(tplSection);
+
+  if (state.material) {
+    const scopeSection = h("div", "meeting-summary-popover__section");
+    scopeSection.append(h("div", "meeting-summary-popover__title", "材料范围"));
+    appendSummaryScope(state, scopeSection);
+    host.append(scopeSection);
+  }
+
+  const footer = h("div", "meeting-summary-popover__footer");
+  const latest = state.summaries[0];
+  const changes = latest && state.material ? prompts.summaryChanges(latest.basis, currentSummaryBasis(state)) : [];
+  const run = h("button", `meeting-btn meeting-btn--block ${changes.length ? "meeting-btn--attention" : "meeting-btn--primary"}`, latest ? "重新生成纪要" : "生成纪要");
+  run.type = "button";
+  run.disabled = busy || !selectedTemplate;
+  run.onclick = () => {
+    state.summaryPopoverOpen = false;
+    renderSummaryPopover(state);
+    renderViewSwitcher(state);
+    void generateSummary(state);
+  };
+  footer.append(run);
+  host.append(footer);
+}
+
 function renderSummary(state) {
   if (state.destroyed) return;
   const section = state.root.querySelector('[data-view-content="summary"]');
@@ -2512,44 +2990,26 @@ function renderSummary(state) {
   section.dataset.state = state.summaryError ? "error" : state.summaryGenerating || state.summarySaving ? "generating" : templateUnavailable ? "template-unavailable" : !latest ? "empty" : changes.length ? "outdated" : "current";
   const retainedEditor = state.summaryEditorElement;
   const summaryTab = state.root.querySelector('[data-view="summary"]');
-  summaryTab.dataset.state = state.summaryError ? "failed" : state.summaryGenerating || state.summarySaving ? "processing" : "idle";
-  summaryTab.setAttribute("aria-label", state.summaryError ? "纪要需要查看" : state.summarySaving ? "正在保存纪要" : state.summaryGenerating ? "正在生成纪要" : "纪要");
+  if (summaryTab) {
+    summaryTab.dataset.state = state.summaryError ? "failed" : state.summaryGenerating || state.summarySaving ? "processing" : changes.length ? "outdated" : "idle";
+    summaryTab.setAttribute("aria-label", state.summaryError ? "纪要需要查看" : state.summarySaving ? "正在保存纪要" : state.summaryGenerating ? "正在生成纪要" : "纪要");
+  }
+  renderViewSwitcher(state);
+  renderSummaryPopover(state);
+  renderDocMeta(state);
   // Keep the native editor alive through material refreshes; replacing it
   // while typing would lose focus and pending edits.
   for (const child of Array.from(section.children)) {
     if (child !== retainedEditor) child.remove();
   }
   if (retainedEditor) retainedEditor.hidden = Boolean(state.summaryGenerating || state.summarySaving || state.summaryError || !latest);
-  const templatePicker = createTemplatePicker({
-    store: state.plugin.summaryTemplates,
-    selectedId: state.summaryTemplateId,
-    disabled: Boolean(state.summaryGenerating || state.summarySaving || state.summaryTemplateSaving),
-    onSelect: (id) => void selectSummaryTemplate(state, id).catch(() => {}),
-    onManage: () => openTemplateManager({
-      store: state.plugin.summaryTemplates, selectedId: state.summaryTemplateId,
-      onUse: (id) => {
-        if (state.destroyed) return;
-        if (state.summaryGenerating || state.summarySaving) throw new Error("纪要正在生成或保存，请完成后再选择模板。");
-        return selectSummaryTemplate(state, id);
-      },
-      confirm: confirmDialog,
-    }),
-  });
-  const appendHeaderBar = () => {
-    const header = h("div", "meeting-view-header meeting-summary-header");
-    header.append(templatePicker);
-    section.prepend(header);
-    if (templateUnavailable) section.append(h("p", "meeting-inline-notice", state.plugin.summaryTemplates.error || "此模板已不可用，请重新选择模板后再生成。"));
-  };
 
   if (state.summaryGenerating || state.summarySaving) {
-    appendHeaderBar();
     renderSummaryStreaming(state, section);
     return;
   }
 
   if (state.summaryError) {
-    appendHeaderBar();
     const error = h("div", "meeting-summary-state");
     error.innerHTML = `${icon("iconMeetingWarning", "meeting-summary-state__icon")}
       <p class="meeting-summary-state__title">${state.summaryDraft ? "纪要尚未保存完成" : "纪要生成失败"}</p>
@@ -2589,7 +3049,6 @@ function renderSummary(state) {
 
   const hasContent = Boolean(latest);
   if (!hasContent && !ai.isConfigured()) {
-    appendHeaderBar();
     section.append(configError(state));
     return;
   }
@@ -2598,7 +3057,9 @@ function renderSummary(state) {
   const overBudget = Boolean(budget && material && material.characters > budget);
 
   if (!hasContent) {
-    appendHeaderBar();
+    if (templateUnavailable) {
+      section.append(h("p", "meeting-inline-notice", state.plugin.summaryTemplates.error || "此模板已不可用，请重新选择模板后再生成。"));
+    }
     if (overBudget) {
       section.append(capacityError(state, material.characters, budget));
       return;
@@ -2617,41 +3078,17 @@ function renderSummary(state) {
     return;
   }
 
-  const toolbar = h("div", "meeting-summary-toolbar");
-  const meta = h("div", "meeting-summary-meta");
-  const metaText = h(
-    "span",
-    "meeting-summary-meta__text",
-    `${latest.generatedAt ? `生成于 ${formatClock(latest.generatedAt)}` : "已生成"}${latest.basis?.templateId ? ` · ${latest.basis.templateName || state.plugin.summaryTemplates.get(latest.basis.templateId)?.name || "自定义模板"}` : ""}${latest.sources ? ` · ${latest.sources}` : ""}`,
-  );
-  if (changes.length) {
-    const outdated = h("span", "meeting-summary-meta__outdated", `${changes.join("、")}已更新，重新生成后生效`);
-    outdated.dataset.state = "outdated";
-    meta.append(metaText, outdated);
-  } else {
-    meta.append(metaText);
-  }
-  const actions = h("div", "meeting-summary-actions");
-  actions.append(templatePicker);
-  // Scope only matters for the next generation, so it waits behind a toggle.
-  const options = h("details", "meeting-summary-options");
-  options.open = Boolean(state.summaryOptionsOpen);
-  options.ontoggle = () => { state.summaryOptionsOpen = options.open; };
-  const optionsToggle = h("summary", "meeting-btn meeting-btn--quiet meeting-btn--small");
-  optionsToggle.innerHTML = `<span>材料范围</span>${icon("iconMeetingChevron")}`;
-  if (incompleteSummaryRecordings(state).length) optionsToggle.dataset.state = "incomplete";
-  const optionsPanel = h("div", "meeting-summary-options__panel");
-  appendSummaryScope(state, optionsPanel);
-  options.append(optionsToggle, optionsPanel);
-  if (state.material) actions.append(options);
-  const regenerate = h("button", `meeting-btn meeting-btn--small ${changes.length ? "meeting-btn--attention" : "meeting-btn--outline"}`, "重新生成");
-  regenerate.type = "button";
-  regenerate.disabled = Boolean(state.summaryTemplateSaving || templateUnavailable);
-  regenerate.onclick = () => void regenerateSummary(state);
-  actions.append(regenerate);
-  toolbar.append(meta, actions);
   const insertAnchor = retainedEditor?.parentNode === section ? retainedEditor : null;
-  section.insertBefore(toolbar, insertAnchor);
+  const quiet = h("div", "meeting-summary-quiet");
+  if (changes.length) {
+    const outdated = h("span", "meeting-summary-quiet__text", `${changes.join("、")}已更新，重新生成后生效`);
+    outdated.dataset.state = "outdated";
+    const regen = h("button", "meeting-link", "重新生成");
+    regen.type = "button";
+    regen.disabled = Boolean(state.summaryTemplateSaving || templateUnavailable);
+    regen.onclick = () => void regenerateSummary(state);
+    quiet.append(outdated, regen);
+  }
   const basis = latest.basis;
   if (basis?.originalTitle === state.meeting?.title && basis?.suggestedTitle && isTimeTitle(basis.originalTitle)) {
     const apply = h("button", "meeting-link", `采用标题「${basis.suggestedTitle}」`);
@@ -2675,10 +3112,9 @@ function renderSummary(state) {
         apply.disabled = false;
       }
     };
-    const suggestion = h("div", "meeting-summary-state__notice");
-    suggestion.append(apply);
-    section.insertBefore(suggestion, insertAnchor);
+    quiet.append(apply);
   }
+  if (quiet.childNodes.length) section.insertBefore(quiet, insertAnchor);
   if (templateUnavailable) {
     section.insertBefore(h("p", "meeting-inline-notice", state.plugin.summaryTemplates.error || "此模板已不可用，请重新选择模板后再生成。"), insertAnchor);
   }
@@ -3226,15 +3662,19 @@ function openMeetingHotwords(state) {
     width: "400px",
     content: '<div class="b3-dialog__content meeting-hotword-dialog"></div>',
     destroyCallback: () => {
+      container.hidden = true;
       home.append(container);
-      container.querySelector("details").open = false;
+      const disclosure = container.querySelector("details");
+      if (disclosure) disclosure.open = false;
       state.hotwordsDialog = null;
     },
   });
   state.hotwordsDialog = dialog;
+  container.hidden = false;
   dialog.element.querySelector(".meeting-hotword-dialog").append(container);
-  container.querySelector("details").open = true;
-  container.querySelector(".meeting-hotword__add").focus();
+  const disclosure = container.querySelector("details");
+  if (disclosure) disclosure.open = true;
+  container.querySelector(".meeting-hotword__add")?.focus();
 }
 
 function openCopyMeeting(state) {
@@ -3324,9 +3764,11 @@ function openMoreMenu(state) {
     disabled: state.root.classList.contains("is-active"),
     click: () => openRecordingSettings(state),
   });
-  if (state.root.clientWidth <= 560) menu.addItem({
+  const hotwordCount = state.meeting?.isMeeting ? effectiveHotwords(state.controller.getPrefs().hotwords, state.meeting).length : 0;
+  menu.addItem({
     icon: "iconMeetingSettings",
-    label: button.dataset.hotwordError === "true" ? "本场热词 · 需要处理" : "本场热词",
+    label: button.dataset.hotwordError === "true" ? "本场热词 · 需要处理"
+      : hotwordCount ? `本场热词 · ${hotwordCount}` : "本场热词",
     disabled: !state.meeting?.isMeeting,
     click: () => openMeetingHotwords(state),
   });
@@ -3429,6 +3871,9 @@ function renderMeetingHotwords(state) {
   const disclosure = h("details", "meeting-hotwords__disclosure");
   disclosure.open = wasOpen;
   const words = effectiveHotwords(prefs.hotwords, state.meeting);
+  const labelText = words.length ? `本场热词 · ${words.length}` : "本场热词";
+  rootSetText(state.root.querySelector('[data-field="hotwords-mode-label"]'), labelText);
+  rootSetText(state.root.querySelector('[data-field="hotwords-menu-label"]'), labelText);
   const toggle = h("summary", "");
   toggle.innerHTML = `<span>热词 · ${words.length}</span>${icon("iconMeetingChevron")}`;
   const panel = h("div", "meeting-hotwords__panel");
@@ -3477,9 +3922,10 @@ function renderMeetingHotwords(state) {
     disclosure.open = true;
   }
   function setMoreStatus() {
+    state.hotwordError = error.textContent || "";
     const more = state.root.querySelector('[data-action="more"]');
-    more.dataset.hotwordError = String(Boolean(error.textContent));
-    more.setAttribute("aria-label", error.textContent ? `更多操作，本场热词需要处理：${error.textContent}` : "更多操作");
+    more.dataset.hotwordError = String(Boolean(state.hotwordError));
+    more.setAttribute("aria-label", state.hotwordError ? `更多操作，本场热词需要处理：${state.hotwordError}` : "更多操作");
   }
   setMoreStatus();
   if (!words.length) tags.append(h("span", "meeting-hotwords__empty", "尚未设置本场热词"));
@@ -3514,8 +3960,7 @@ function renderMeetingHotwords(state) {
       excludedHotwords: current.excludedHotwords.filter((word) => !added.includes(word)) }));
   };
   state.addSelectedHotwords = (value) => {
-    if (state.root.clientWidth <= 560) openMeetingHotwords(state);
-    disclosure.open = true;
+    openMeetingHotwords(state);
     add.click();
     input.value = value;
     input.select();
