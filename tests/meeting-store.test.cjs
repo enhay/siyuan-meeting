@@ -94,6 +94,11 @@ test("deleting a recording with its transcript removes only that recording's tra
 // Protect meeting-only vocabulary when metadata serialization changes.
 test("meeting hotword choices survive reopening without changing unrelated attributes", async (t) => {
   const api = require("../src/siyuan-api");
+  const files = new Map();
+  meetingStore.setDataStorage({
+    saveData: async (key, value) => files.set(key, JSON.stringify(value)),
+    loadData: async (key) => JSON.parse(files.get(key)),
+  });
   const attrs = { [meetingStore.ATTR.id]: "meeting-hotwords", [meetingStore.ATTR.mode]: "online" };
   const id = "20261028135318-8vni2st";
   t.mock.method(api, "getDocMeta", async () => ({ id, content: "会议", box: "notebook" }));
@@ -105,6 +110,9 @@ test("meeting hotword choices survive reopening without changing unrelated attri
   assert.deepEqual(reopened.excludedHotwords, ["云芽租"]);
   assert.equal(reopened.useGlobalHotwords, false);
   assert.equal(reopened.mode, "online");
+  assert.deepEqual(JSON.parse(files.get(`meetings/${id}-hotwords.json`)), {
+    hotwords: ["星河", "晓岚"], excludedHotwords: ["云芽租"], useGlobalHotwords: false,
+  });
 });
 
 test("a newly created meeting falls back to block info while SQL catches up", async () => {
@@ -150,10 +158,8 @@ test("new meetings share the selected notebook meeting directory while keeping n
   ]);
 });
 
-// New child-document creation must preserve links in both native reading directions.
-test("creating transcript and summary children persists native references back to the meeting and excludes navigation from notes", async (t) => {
+test("creating transcript and summary children keeps the native documents free of navigation", async (t) => {
   const api = require("../src/siyuan-api");
-  const { parseIal } = require("../src/util");
   const parent = "20261029100000-abcdefg";
   const transcript = "20261029100100-abcdefg";
   const summary = "20261029100200-abcdefg";
@@ -167,21 +173,42 @@ test("creating transcript and summary children persists native references back t
     return id;
   });
   t.mock.method(api, "setBlockAttrs", async (id, attrs) => children.push({ id, attrs }));
-  t.mock.method(api, "listBlocksWithAttr", async (id, attr) => docs.get(id).filter((block) => block.attrs?.[attr]));
-  t.mock.method(api, "prependMarkdownRaw", async (id, markdown) => {
-    docs.get(id).unshift({ id: `nav-${id}-${docs.get(id).length}`, markdown, attrs: parseIal(markdown) });
-  });
-  t.mock.method(api, "post", async (_endpoint, { id }) => docs.get(id));
+  t.mock.method(api, "prependMarkdownRaw", async (id, markdown) => docs.get(id).unshift({ markdown }));
+  t.mock.method(api, "getDocMarkdown", async (id) => docs.get(id).map((block) => block.markdown).join("\n\n"));
   const meeting = { id: parent, notebookId: "notebook" };
   assert.equal(await meetingStore.ensureTranscriptDoc(meeting), transcript);
   await meetingStore.ensureSummaryDoc(meeting);
   assert.equal(await meetingStore.ensureTranscriptDoc(meeting), transcript);
-  assert.deepEqual(docs.get(parent).filter((block) => block.attrs).map((block) => block.markdown), [
-    `((` + summary + ` '纪要'))\n{: custom-meeting-navigation="summary"}\n`,
-    `((` + transcript + ` '转写'))\n{: custom-meeting-navigation="transcript"}\n`,
-  ]);
-  for (const id of [transcript, summary]) {
-    assert.equal(docs.get(id)[0].markdown, `((` + parent + ` '返回会议'))\n{: custom-meeting-navigation="parent"}\n`);
-  }
   assert.equal(await meetingStore.readBodyMarkdown(parent), "**保留原始笔记**");
+  assert.deepEqual([...docs.values()], [[{ id: "note", markdown: "**保留原始笔记**" }], [], []]);
+});
+
+test("an old meeting with only a transcript link and a native empty paragraph has no notes", async (t) => {
+  const api = require("../src/siyuan-api");
+  const navigation = { id: "link", type: "p", markdown: "((20261125141629-riqa4ay '转写'))",
+    attrs: { [meetingStore.ATTR.navigation]: "transcript" } };
+  const blocks = [navigation, { id: "blank", type: "p", attrs: {} }];
+  t.mock.method(api, "getDocMarkdown", async () => navigation.markdown + "\n\n\u200d");
+  t.mock.method(api, "listBlocksWithAttr", async () => blocks);
+  assert.equal(await meetingStore.readBodyMarkdown("meeting"), "");
+});
+
+// A completed transcription must not schedule a second paid repair from a stale file.
+test("clearing transcription gaps supersedes saved ranges when the meeting reopens", async (t) => {
+  const api = require("../src/siyuan-api");
+  const meeting = { id: "20261029100000-abcdefg" };
+  const block = { id: "20261029100100-abcdefg", attrs: { [meetingStore.ATTR.recordingId]: "recording" } };
+  const files = new Map();
+  meetingStore.setDataStorage({
+    saveData: async (key, value) => files.set(key, JSON.stringify(value)),
+    loadData: async (key) => JSON.parse(files.get(key)),
+  });
+  t.mock.method(api, "listChildDocs", async () => [{ id: "transcript" }]);
+  t.mock.method(api, "listBlocksWithAttr", async () => [block]);
+  t.mock.method(api, "setBlockAttrs", async (_id, patch) => Object.assign(block.attrs, patch));
+  const gaps = [{ startMs: 1000, endMs: 5000, channel: 0 }];
+  await meetingStore.updateRecordingTranscription(meeting, "recording", { gaps });
+  assert.deepEqual((await meetingStore.readTranscriptData(meeting)).recordings[0].gaps, gaps);
+  await meetingStore.updateRecordingTranscription(meeting, "recording", { gaps: [] });
+  assert.deepEqual((await meetingStore.readTranscriptData(meeting)).recordings[0].gaps, []);
 });

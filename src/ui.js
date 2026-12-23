@@ -668,10 +668,10 @@ function mountMeetingTab(plugin, tab) {
       return;
     }
     state.materialDirty = true;
-    void Promise.all([refreshRecordings(state), refreshTranscript(state)]).then(() => {
+    void refreshTranscriptData(state).then((data) => {
       if (state.destroyed) return;
       if (resolveMeetingView(state) === "transcript") renderTranscriptView(state);
-      if (resolveMeetingView(state) === "summary") void safeRefreshMaterial(state);
+      if (resolveMeetingView(state) === "summary") void safeRefreshMaterial(state, data);
     }).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
   });
   onCleanup(unsubscribeTranscription);
@@ -1015,10 +1015,7 @@ function mountMeetingTab(plugin, tab) {
   }, 500);
   const refreshNativeTranscript = debounce(() => {
     if (state.destroyed || !state.meeting || state.transcriptEditing) return;
-    void (async () => {
-      await refreshRecordings(state);
-      await refreshTranscript(state);
-    })().catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
+    void refreshTranscriptData(state).catch((error) => showMessage(`刷新转写失败：${error.message}`, 5000, "error"));
   }, 500);
   onCleanup(() => refreshNativeTranscript.cancel());
 
@@ -1054,12 +1051,8 @@ function mountMeetingTab(plugin, tab) {
         wysiwyg.addEventListener("input", markMaterialDirty);
         onCleanup(() => wysiwyg.removeEventListener("input", markMaterialDirty));
       }
-      await Promise.all([
-        refreshRecordings(state),
-        refreshTranscript(state),
-        refreshSummaries(state),
-      ]);
-      await safeRefreshMaterial(state);
+      const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
+      await safeRefreshMaterial(state, data);
       // Opening notes must still work if the capture window is unavailable.
       await loadDevices(state).catch((error) => console.warn("[siyuan-meeting] microphone list", error));
       renderChrome(state, field, action);
@@ -1709,8 +1702,18 @@ async function applySeekToMeeting(state, seek) {
   else state.audio.addEventListener("loadedmetadata", play, { once: true });
 }
 
+async function refreshTranscriptData(state) {
+  const data = await meetingStore.readTranscriptData(state.meeting);
+  applyRecordings(state, data.recordings);
+  applyTranscript(state, data.segments);
+  return data;
+}
+
 async function refreshRecordings(state) {
-  const { recordings } = await meetingStore.readRecordings(state.meeting);
+  applyRecordings(state, (await meetingStore.readRecordings(state.meeting)).recordings);
+}
+
+function applyRecordings(state, recordings) {
   state.recordings = recordings;
   state.meeting.segments = recordings.length;
   const available = recordings.filter((item) => !item.deleted);
@@ -1727,7 +1730,10 @@ async function refreshRecordings(state) {
 }
 
 async function refreshTranscript(state) {
-  const { segments } = await meetingStore.readTranscript(state.meeting);
+  applyTranscript(state, (await meetingStore.readTranscript(state.meeting)).segments);
+}
+
+function applyTranscript(state, segments) {
   state.transcript = segments;
   const section = state.root.querySelector('[data-section="transcript"]');
   if (section && resolveMeetingView(state) === "transcript" && !state.transcriptEditing) renderTranscript(state, section);
@@ -1755,16 +1761,16 @@ async function refreshSummaries(state) {
   renderSummary(state);
 }
 
-function safeRefreshMaterial(state) {
-  return refreshMaterial(state).catch((error) => {
+function safeRefreshMaterial(state, data) {
+  return refreshMaterial(state, data).catch((error) => {
     state.summaryError = `读取纪要材料失败：${error.message}`;
     renderSummary(state);
   });
 }
 
-async function refreshMaterial(state) {
+async function refreshMaterial(state, data) {
   const [notes, { segments }] = await Promise.all([
-    meetingStore.readBodyMarkdown(state.docId), meetingStore.readTranscript(state.meeting),
+    meetingStore.readBodyMarkdown(state.docId), data ?? meetingStore.readTranscript(state.meeting),
   ]);
   if (state.destroyed) return;
   state.hasNotes = Boolean(String(notes || "").trim());
@@ -1811,8 +1817,8 @@ async function refreshMaterial(state) {
 async function refreshAfterSave(state) {
   if (!state.meeting) return;
   try {
-    await Promise.all([refreshRecordings(state), refreshTranscript(state)]);
-    await safeRefreshMaterial(state);
+    const data = await refreshTranscriptData(state);
+    await safeRefreshMaterial(state, data);
     renderChrome(
       state,
       (name) => state.root.querySelector(`[data-field="${name}"]`),
@@ -1896,8 +1902,7 @@ async function deleteRecordingAction(state, recording) {
   }
   try {
     await meetingStore.deleteRecording(state.meeting, recording.recordingId, { deleteTranscript: choice.checked });
-    await refreshRecordings(state);
-    await refreshTranscript(state);
+    await refreshTranscriptData(state);
     showMessage(choice.checked ? "录音及转写文字已删除" : "录音已删除，转写文字已保留");
   } catch (error) {
     showMessage(error.message, 6000, "error");
@@ -2011,9 +2016,8 @@ async function startTranscription(state, recording) {
   state.transcriptionRequests.set(recordingId, { phase: "checking" });
   renderTranscriptionFeedback(state, recording.recordingId);
   try {
-    const { recordings } = await meetingStore.readRecordings(state.meeting);
+    const { recordings, segments } = await meetingStore.readTranscriptData(state.meeting);
     recording = recordings.find((item) => item.recordingId === recording.recordingId) || recording;
-    const { segments } = await meetingStore.readTranscript(state.meeting);
     const hasText = segments.some((item) => item.recordingId === recording.recordingId);
     const fingerprint = await meetingStore.transcriptFingerprint(state.meeting, recording.recordingId);
     if (hasText || recording.transcriptionStatus === "done") {
@@ -3387,13 +3391,11 @@ async function generateSummary(state) {
     const { conf } = await api.post("/api/system/getConf");
     const resolved = JSON.parse(JSON.stringify(ai.getEditingModel(conf.ai || null)));
     if (!resolved) throw new Error("尚未配置 AI：请在思源设置中配置 AI 模型");
-    await refreshRecordings(state);
-    await refreshTranscript(state);
-    await refreshSummaries(state);
+    const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
     if (state.summaries.length > 1) {
       throw new Error("这场会议中有多份旧纪要。请先在思源中保留一份，再重新生成。");
     }
-    await refreshMaterial(state);
+    await refreshMaterial(state, data);
     const budget = prompts.contextCharacterBudget(resolved?.model);
     const template = state.plugin.summaryTemplates.get(state.summaryTemplateId);
     if (!template) throw new Error("模板已不可用，请重新选择模板后再生成。");
@@ -3708,8 +3710,7 @@ function openCopyMeeting(state) {
         if (body) parts.push("## 笔记\n\n" + body);
       }
       if (scope.includes("transcript")) {
-        const { segments } = await meetingStore.readTranscript(meeting);
-        const { recordings } = await meetingStore.readRecordings(meeting);
+        const { segments, recordings } = await meetingStore.readTranscriptData(meeting);
         const groups = transcriptRecordings(recordings, segments);
         const body = groups.map((recording) => {
           const text = formatTranscriptForCopy(segments.filter((item) => item.recordingId === recording.recordingId));
@@ -3789,8 +3790,8 @@ function openMoreMenu(state) {
 async function refreshAll(state) {
   try {
     state.meeting = await meetingStore.getMeeting(state.docId);
-    await Promise.all([refreshRecordings(state), refreshTranscript(state), refreshSummaries(state)]);
-    await refreshMaterial(state);
+    const [data] = await Promise.all([refreshTranscriptData(state), refreshSummaries(state)]);
+    await refreshMaterial(state, data);
     renderChrome(state, (name) => state.root.querySelector(`[data-field="${name}"]`), (name) => state.root.querySelector(`[data-action="${name}"]`));
     renderMeetingView(state);
     state.tab.tab?.updateTitle?.(state.meeting.title || "");

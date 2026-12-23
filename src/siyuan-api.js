@@ -132,8 +132,10 @@ async function deleteBlocks(ids) {
 }
 
 async function getDocMarkdown(id) {
-  const data = await post("/api/export/exportMdContent", { id, addTitle: false, yfm: false });
-  return String(data?.content || "").replace(/\s+$/u, "");
+  // Preserve references without expanding other documents into AI material.
+  const data = await post("/api/export/exportMdContent", { id, addTitle: false, yfm: false, refMode: 0 });
+  if (typeof data?.content !== "string") throw new Error("无法完整读取会议正文，请重新打开会议后重试");
+  return data.content.trimEnd();
 }
 
 async function resolveAssetPath(assetPath) {
@@ -276,7 +278,7 @@ async function listBlocksWithAttr(parentID, attrName) {
   return rows.flatMap((row) => {
     const entry = attrsById.get(row.id);
     if (!entry) throw new Error("会议文档在读取期间发生变化，请重新加载会议数据。");
-    return Object.hasOwn(entry.attrs, attrName) ? [{ ...row, ...entry }] : [];
+    return attrName === undefined || Object.hasOwn(entry.attrs, attrName) ? [{ ...row, ...entry }] : [];
   });
 }
 

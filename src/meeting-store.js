@@ -27,6 +27,7 @@ const ATTR = {
   recordingId: "custom-recording-id",
   recordingIndex: "custom-recording-index",
   recordingStarted: "custom-recording-started",
+  recordingData: "custom-recording-data",
   recordingDuration: "custom-recording-duration",
   recordingSampleRate: "custom-recording-sample-rate",
   recordingChannels: "custom-recording-channels",
@@ -57,6 +58,7 @@ const ATTR = {
   summaryFingerprint: "custom-summary-fingerprint",
   summaryTemplate: "custom-meeting-summary-template",
   summaryBasis: "custom-summary-basis",
+  hotwordData: "custom-meeting-hotword-data",
   hotwords: "custom-meeting-hotwords",
   excludedHotwords: "custom-meeting-excluded-hotwords",
   useGlobalHotwords: "custom-meeting-use-global-hotwords",
@@ -70,6 +72,51 @@ const MEETING_STATUS = {
   paused: "paused",
   done: "done",
 };
+
+let storage;
+
+function setDataStorage(plugin) {
+  storage = plugin;
+}
+
+function dataPath(id, kind) {
+  if (!isBlockId(id)) throw new Error("会议数据地址无效");
+  return `meetings/${id}-${kind}.json`;
+}
+
+async function saveData(id, kind, value) {
+  const file = dataPath(id, kind);
+  // The plugin SDK rejects failed writes with a kernel response, not an Error.
+  const result = await storage.saveData(file, value).catch((cause) => {
+    throw new Error("会议数据保存失败，请重试", { cause });
+  });
+  if (result?.code) throw new Error("会议数据保存失败，请重试");
+}
+
+function validWords(words) {
+  return Array.isArray(words) && words.every((word) => typeof word === "string");
+}
+
+async function loadData(id, kind) {
+  const value = await storage.loadData(dataPath(id, kind));
+  if (kind === "hotwords" && validWords(value?.hotwords) && validWords(value.excludedHotwords)
+    && typeof value.useGlobalHotwords === "boolean") {
+    return { hotwords: parseHotwords(value.hotwords), excludedHotwords: parseHotwords(value.excludedHotwords),
+      useGlobalHotwords: value.useGlobalHotwords };
+  }
+  if (kind === "recording" && Number.isFinite(value?.seconds) && value.seconds >= 0
+    && Number.isInteger(value.sampleRate) && value.sampleRate >= 0
+    && Number.isInteger(value.channels) && value.channels >= 0
+    && Array.isArray(value.events) && value.events.every((event) => typeof event?.type === "string"
+      && (event.elapsedMs === undefined || Number.isFinite(event.elapsedMs)))) {
+    return { seconds: value.seconds, sampleRate: value.sampleRate, channels: value.channels, events: value.events };
+  }
+  if (kind === "gaps" && Array.isArray(value) && value.every((gap) => Number.isFinite(gap?.startMs)
+    && gap.startMs >= 0 && Number.isFinite(gap.endMs) && gap.endMs > gap.startMs && Number.isInteger(gap.channel))) {
+    return value;
+  }
+  throw new Error("会议数据缺失或格式错误，请检查思源同步后重试");
+}
 
 function meetingFrom(row, attrs = {}) {
   return {
@@ -100,38 +147,24 @@ async function ensureMeetingDirectory(notebookId) {
   return api.createDoc({ notebookId, title: "会议", markdown: "" });
 }
 
-async function addNavigationLink(docId, role, targetId, label) {
-  if (![docId, targetId].every(isBlockId)) throw new Error("会议导航的文档地址无效");
-  const links = await api.listBlocksWithAttr(docId, ATTR.navigation);
-  if (links.some((block) => block.attrs[ATTR.navigation] === role)) return;
-  await api.prependMarkdownRaw(docId,
-    `((${targetId} '${label}'))\n{: ${ATTR.navigation}="${role}"}\n`);
+// TODO(siyuan-meeting): retire navigation filtering once legacy meetings are migrated.
+function contentBlocks(blocks) {
+  return blocks.filter((block) => !block.attrs[ATTR.navigation]);
 }
 
-async function linkChildDoc(meeting, childId, kind, title) {
-  await addNavigationLink(childId, "parent", meeting.id, "返回会议");
-  await addNavigationLink(meeting.id, kind, childId, title);
-}
-
-async function contentBlocks(docId) {
-  const [blocks, navigation] = await Promise.all([
-    api.post("/api/block/getChildBlocks", { id: docId }),
-    api.listBlocksWithAttr(docId, ATTR.navigation),
-  ]);
-  const excluded = new Set(navigation.map((block) => block.id));
-  return blocks.filter((block) => !excluded.has(block.id));
-}
-
-// Navigation is document structure, not meeting material or generated content.
 async function readBodyMarkdown(docId) {
-  const navigation = await api.listBlocksWithAttr(docId, ATTR.navigation);
-  if (!navigation.length) return api.getDocMarkdown(docId);
-  const excluded = new Set(navigation.map((block) => block.id));
-  const blocks = await api.post("/api/block/getChildBlocks", { id: docId });
-  return blocks.filter((block) => !excluded.has(block.id)).map((block) => {
-    if (typeof block.markdown !== "string") throw new Error("无法完整读取会议正文，请重新打开会议后重试");
-    return block.markdown;
-  }).join("\n\n").trim();
+  let body = await api.getDocMarkdown(docId);
+  if (body.includes("((")) {
+    const blocks = await api.listBlocksWithAttr(docId);
+    if (blocks.some((block) => block.attrs[ATTR.navigation])) {
+      body = contentBlocks(blocks).map((block) => {
+        if (typeof block.markdown === "string") return block.markdown;
+        if (block.type === "p" && !block.content) return "";
+        throw new Error("无法完整读取会议正文，请重新打开会议后重试");
+      }).join("\n\n").trim();
+    }
+  }
+  return /^[\s\u200d]*$/u.test(body) ? "" : body;
 }
 
 async function createMeeting({ title, notebookId, mode = "offline" }) {
@@ -194,7 +227,9 @@ async function getMeeting(docId) {
     await new Promise((resolve) => setTimeout(resolve, 120));
     attrs = await api.getBlockAttrs(docId);
   }
-  return meetingFrom(row, attrs);
+  const meeting = meetingFrom(row, attrs);
+  if (attrs[ATTR.hotwordData]) Object.assign(meeting, await loadData(docId, "hotwords"));
+  return meeting;
 }
 
 async function listMeetings(limit = 200, query = "", offset = 0) {
@@ -227,14 +262,10 @@ async function savePreNotes(docId, markdown) {
 }
 
 async function saveHotwords(docId, { hotwords, excludedHotwords, useGlobalHotwords }) {
-  if (!isBlockId(docId)) throw new Error("无法找到这场会议，请重新打开");
   const saved = { hotwords: parseHotwords(hotwords), excludedHotwords: parseHotwords(excludedHotwords),
     useGlobalHotwords: useGlobalHotwords !== false };
-  await api.setBlockAttrs(docId, {
-    [ATTR.hotwords]: saved.hotwords.join(" "),
-    [ATTR.excludedHotwords]: saved.excludedHotwords.join(" "),
-    [ATTR.useGlobalHotwords]: saved.useGlobalHotwords ? "1" : "0",
-  });
+  await saveData(docId, "hotwords", saved);
+  await api.setBlockAttrs(docId, { [ATTR.hotwordData]: "1" });
   return saved;
 }
 
@@ -262,7 +293,6 @@ async function ensureTranscriptDoc(meeting) {
     [ATTR.child]: "transcript",
     [ATTR.parent]: meeting.id,
   });
-  await linkChildDoc(meeting, id, "transcript", title);
   return id;
 }
 
@@ -278,17 +308,7 @@ async function ensureSummaryDoc(meeting) {
     [ATTR.child]: "summary",
     [ATTR.parent]: meeting.id,
   });
-  await linkChildDoc(meeting, id, "summary", title);
   return { id, title };
-}
-
-function eventsToAttr(events) {
-  if (!Array.isArray(events) || !events.length) return "";
-  try {
-    return JSON.stringify(events.slice(-200));
-  } catch {
-    return "";
-  }
 }
 
 function parseEvents(value) {
@@ -305,24 +325,26 @@ function parseEvents(value) {
 // the write so live sentence batches do not depend on the SQL index catching up.
 const recordingBlocks = new Map();
 
+async function recordingBlockId(transcriptId, recordingId) {
+  const blocks = await api.listBlocksWithAttr(transcriptId, ATTR.recordingId);
+  return blocks.find(({ attrs }) => attrs[ATTR.recordingId] === recordingId)?.id;
+}
+
 async function ensureRecording(meeting, meta) {
   const key = `${meeting.id}:${meta.recordingId}`;
   if (recordingBlocks.has(key)) return recordingBlocks.get(key);
-  const { recordings } = await readRecordings(meeting);
-  const existing = recordings.find((item) => item.recordingId === meta.recordingId);
-  if (existing) {
-    recordingBlocks.set(key, existing.blockId);
-    return existing.blockId;
-  }
   const transcriptId = await ensureTranscriptDoc(meeting);
+  const existing = await recordingBlockId(transcriptId, meta.recordingId);
+  if (existing) {
+    recordingBlocks.set(key, existing);
+    return existing;
+  }
   const id = new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "-" + randomUUID().slice(0, 7);
   const attrs = {
     id,
     [ATTR.recordingId]: meta.recordingId,
     [ATTR.recordingIndex]: String(Number(meta.segmentNo || 0) + 1),
     [ATTR.recordingStarted]: meta.source === "import" ? "" : meta.startedAt || new Date().toISOString(),
-    [ATTR.recordingSampleRate]: String(meta.sampleRate ?? 16000),
-    [ATTR.recordingChannels]: String(meta.channels ?? 1),
     [ATTR.realtimeEnabled]: meta.realtimeEnabled ? "1" : "0",
     [ATTR.realtimeHotwords]: parseHotwords(meta.hotwords).join(" "),
     [ATTR.recordingDevice]: meta.deviceId || "",
@@ -338,6 +360,10 @@ async function appendRecording(meeting, { assetPath, meta, seconds, events = [] 
   if (!isAssetPath(assetPath)) throw new Error("录音尚未保存到思源，已保留本机文件");
   const recordingId = meta.recordingId || randomUUID();
   const blockId = await ensureRecording(meeting, { ...meta, recordingId });
+  await saveData(blockId, "recording", {
+    seconds: Math.max(0, Number(seconds) || 0), sampleRate: meta.sampleRate ?? 16000,
+    channels: meta.channels ?? 1, events,
+  });
   const savedAttrs = await api.getBlockAttrs(blockId);
   await api.post("/api/block/updateBlock", {
     id: blockId, dataType: "markdown",
@@ -353,8 +379,7 @@ async function appendRecording(meeting, { assetPath, meta, seconds, events = [] 
       [ATTR.recordingFormat]: meta.format,
       [ATTR.transcriptionStatus]: "idle",
     } : {}),
-    [ATTR.recordingDuration]: String(Math.max(0, Number(seconds) || 0)),
-    [ATTR.recordingEvents]: eventsToAttr(events),
+    [ATTR.recordingData]: "1",
     [ATTR.recordingInterrupted]: meta.interrupted ? "1" : "0",
     ...(meta.interrupted ? { [ATTR.transcriptionStatus]: "incomplete", [ATTR.transcriptionError]: "录音意外中断，转写可能不完整，可手动重新转写" } : {}),
   });
@@ -362,45 +387,60 @@ async function appendRecording(meeting, { assetPath, meta, seconds, events = [] 
     transcriptId: await ensureTranscriptDoc(meeting), seconds, assetPath, meta, events };
 }
 
+async function readTranscriptData(meeting) {
+  const transcript = await findChild(meeting.id, "transcript");
+  if (!transcript) return { transcriptId: "", recordings: [], segments: [] };
+  const blocks = await api.listBlocksWithAttr(transcript.id);
+  return {
+    transcriptId: transcript.id,
+    recordings: await recordingRows(transcript.id, blocks.filter(({ attrs }) => attrs[ATTR.recordingId])),
+    segments: transcriptRows(blocks.filter(({ attrs }) => Object.hasOwn(attrs, ATTR.transcriptStart))),
+  };
+}
+
 async function readRecordings(meeting) {
   const transcript = await findChild(meeting.id, "transcript");
   if (!transcript) return { transcriptId: "", recordings: [] };
   const blocks = await api.listBlocksWithAttr(transcript.id, ATTR.recordingId);
-  const recordings = blocks
-    .map((block) => {
-      const attrs = block.attrs;
-      const actualAsset = Object.hasOwn(block, "audioSrc") ? block.audioSrc : attrs[ATTR.recordingAsset];
-      return {
-        blockId: block.id,
-        transcriptId: transcript.id,
-        recordingId: attrs[ATTR.recordingId] || "",
-        index: Number(attrs[ATTR.recordingIndex] || 0) || 0,
-        startedAt: attrs[ATTR.recordingStarted] || "",
-        seconds: Number(attrs[ATTR.recordingDuration] || 0) || 0,
-        sampleRate: Number(attrs[ATTR.recordingSampleRate] || 0) || 0,
-        channels: attrs[ATTR.recordingSource] === "import" ? Number(attrs[ATTR.recordingChannels]) || 0 : Number(attrs[ATTR.recordingChannels] || 1) || 1,
-        source: attrs[ATTR.recordingSource] || "",
-        originalName: attrs[ATTR.recordingName] || "",
-        format: attrs[ATTR.recordingFormat] || "",
-        assetPath: isAssetPath(actualAsset) ? actualAsset : "",
-        peaksStale: Boolean(actualAsset && attrs[ATTR.recordingAsset] && actualAsset !== attrs[ATTR.recordingAsset]),
-        deleted: attrs[ATTR.recordingDeleted] === "1" || (Boolean(attrs[ATTR.recordingAsset]) && !actualAsset),
-        interrupted: attrs[ATTR.recordingInterrupted] === "1",
-        events: parseEvents(attrs[ATTR.recordingEvents]),
-        transcriptionStatus: attrs[ATTR.transcriptionStatus] || "",
-        transcriptionError: attrs[ATTR.transcriptionError] || "",
-        transcriptionIssue: attrs[ATTR.transcriptionIssue] || "",
-        transcriptionFingerprint: attrs[ATTR.transcriptionFingerprint] || "",
-        gaps: parseEvents(attrs[ATTR.transcriptionGaps]),
-        realtimeEnabled: attrs[ATTR.realtimeEnabled] === "1",
-        realtimeHotwords: parseHotwords(attrs[ATTR.realtimeHotwords]),
-        fileHotwords: parseHotwords(attrs[ATTR.fileHotwords]),
-        deviceId: attrs[ATTR.recordingDevice] || "",
-      };
-    })
-    .filter((item) => item.recordingId)
-    .sort((a, b) => a.index - b.index);
-  return { transcriptId: transcript.id, recordings };
+  return { transcriptId: transcript.id, recordings: await recordingRows(transcript.id, blocks) };
+}
+
+async function recordingRows(transcriptId, blocks) {
+  const recordings = await Promise.all(blocks.map(async (block) => {
+    const attrs = block.attrs;
+    const details = attrs[ATTR.recordingData] ? await loadData(block.id, "recording") : {
+      seconds: Number(attrs[ATTR.recordingDuration] || 0) || 0,
+      sampleRate: Number(attrs[ATTR.recordingSampleRate] || 0) || 0,
+      channels: attrs[ATTR.recordingSource] === "import" ? Number(attrs[ATTR.recordingChannels]) || 0 : Number(attrs[ATTR.recordingChannels] || 1) || 1,
+      events: parseEvents(attrs[ATTR.recordingEvents]),
+    };
+    const actualAsset = Object.hasOwn(block, "audioSrc") ? block.audioSrc : attrs[ATTR.recordingAsset];
+    return {
+      blockId: block.id,
+      transcriptId,
+      recordingId: attrs[ATTR.recordingId] || "",
+      index: Number(attrs[ATTR.recordingIndex] || 0) || 0,
+      startedAt: attrs[ATTR.recordingStarted] || "",
+      ...details,
+      source: attrs[ATTR.recordingSource] || "",
+      originalName: attrs[ATTR.recordingName] || "",
+      format: attrs[ATTR.recordingFormat] || "",
+      assetPath: isAssetPath(actualAsset) ? actualAsset : "",
+      peaksStale: Boolean(actualAsset && attrs[ATTR.recordingAsset] && actualAsset !== attrs[ATTR.recordingAsset]),
+      deleted: attrs[ATTR.recordingDeleted] === "1" || (Boolean(attrs[ATTR.recordingAsset]) && !actualAsset),
+      interrupted: attrs[ATTR.recordingInterrupted] === "1",
+      transcriptionStatus: attrs[ATTR.transcriptionStatus] || "",
+      transcriptionError: attrs[ATTR.transcriptionError] || "",
+      transcriptionIssue: attrs[ATTR.transcriptionIssue] || "",
+      transcriptionFingerprint: attrs[ATTR.transcriptionFingerprint] || "",
+      gaps: attrs[ATTR.transcriptionGaps] === "file" ? await loadData(block.id, "gaps") : parseEvents(attrs[ATTR.transcriptionGaps]),
+      realtimeEnabled: attrs[ATTR.realtimeEnabled] === "1",
+      realtimeHotwords: parseHotwords(attrs[ATTR.realtimeHotwords]),
+      fileHotwords: parseHotwords(attrs[ATTR.fileHotwords]),
+      deviceId: attrs[ATTR.recordingDevice] || "",
+    };
+  }));
+  return recordings.filter((item) => item.recordingId).sort((a, b) => a.index - b.index);
 }
 
 async function deleteRecording(meeting, recordingId, { deleteTranscript = false } = {}) {
@@ -437,7 +477,11 @@ async function readTranscript(meeting) {
   const transcript = await findChild(meeting.id, "transcript");
   if (!transcript) return { transcriptId: "", segments: [] };
   const blocks = await api.listBlocksWithAttr(transcript.id, ATTR.transcriptStart);
-  const segments = blocks
+  return { transcriptId: transcript.id, segments: transcriptRows(blocks) };
+}
+
+function transcriptRows(blocks) {
+  return blocks
     .map((block) => {
       const attrs = block.attrs;
       return {
@@ -454,7 +498,6 @@ async function readTranscript(meeting) {
     })
     .filter((item) => item.text.trim())
     .sort((a, b) => a.startMs - b.startMs);
-  return { transcriptId: transcript.id, segments };
 }
 
 async function renameTranscriptSpeaker(meeting, oldLabel, nextLabel, targets) {
@@ -529,9 +572,9 @@ async function transcriptFingerprint(meeting, recordingId) {
 
 async function writeTranscript(meeting, recordingId, segments, { append = false, expectedFingerprint } = {}) {
   const transcriptId = await ensureTranscriptDoc(meeting);
-  const previous = await transcriptBlocks(meeting, recordingId);
-  const { recordings } = await readRecordings(meeting);
-  const savedFingerprint = recordings.find((item) => item.recordingId === recordingId)?.transcriptionFingerprint;
+  const blocks = await api.listBlocksWithAttr(transcriptId);
+  const previous = blocks.filter(({ attrs }) => attrs[ATTR.transcriptRecording] === recordingId);
+  const savedFingerprint = blocks.find(({ attrs }) => attrs[ATTR.recordingId] === recordingId)?.attrs[ATTR.transcriptionFingerprint];
   const preserveEditedFingerprint = append && previous.length && (!savedFingerprint || savedFingerprint !== blocksFingerprint(previous));
   if (expectedFingerprint !== undefined && blocksFingerprint(previous) !== expectedFingerprint) {
     const error = new Error("转写文字已被修改，已保留修改");
@@ -602,8 +645,8 @@ async function updateRecordingTranscription(meeting, recordingId, patch) {
   const key = `${meeting.id}:${recordingId}`;
   let blockId = recordingBlocks.get(key);
   if (!blockId) {
-    const { recordings } = await readRecordings(meeting);
-    blockId = recordings.find((item) => item.recordingId === recordingId)?.blockId;
+    const transcript = await findChild(meeting.id, "transcript");
+    if (transcript) blockId = await recordingBlockId(transcript.id, recordingId);
   }
   if (!blockId) throw new Error("找不到对应的录音，请重新打开会议");
   const fields = {
@@ -612,14 +655,16 @@ async function updateRecordingTranscription(meeting, recordingId, patch) {
     transcriptionIssue: ATTR.transcriptionIssue,
     transcriptionFingerprint: ATTR.transcriptionFingerprint,
     fileHotwords: ATTR.fileHotwords,
-    gaps: ATTR.transcriptionGaps,
     realtimeEnabled: ATTR.realtimeEnabled,
   };
   const attrs = {};
+  if (patch.gaps) {
+    if (patch.gaps.length) await saveData(blockId, "gaps", patch.gaps);
+    attrs[ATTR.transcriptionGaps] = patch.gaps.length ? "file" : "";
+  }
   for (const [name, value] of Object.entries(patch)) {
     if (!fields[name]) continue;
-    attrs[fields[name]] = name === "gaps" ? JSON.stringify(value)
-      : name === "realtimeEnabled" ? (value ? "1" : "0") : String(value || "");
+    attrs[fields[name]] = name === "realtimeEnabled" ? (value ? "1" : "0") : String(value || "");
   }
   await api.setBlockAttrs(blockId, attrs);
 }
@@ -692,7 +737,7 @@ async function saveSummary(meeting, { markdown, sources = "", generatedAt = new 
     target = { id: latest.id, title: latest.title };
     // Capture the old block ids and append the new content first. If the
     // append fails, the previous summary is still intact.
-    oldBlocks = await contentBlocks(target.id);
+    oldBlocks = contentBlocks(await api.listBlocksWithAttr(target.id));
     replaced = true;
   }
 
@@ -729,6 +774,7 @@ async function saveSummary(meeting, { markdown, sources = "", generatedAt = new 
 module.exports = {
   ATTR,
   MEETING_STATUS,
+  setDataStorage,
   createMeeting,
   getMeeting,
   listMeetings,
@@ -747,6 +793,7 @@ module.exports = {
   readRecordings,
   deleteRecording,
   readTranscript,
+  readTranscriptData,
   renameTranscriptSpeaker,
   writeTranscript,
   transcriptFingerprint,

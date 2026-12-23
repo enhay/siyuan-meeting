@@ -38,6 +38,11 @@ test("M4A duration comes from versioned movie metadata and rejects truncated con
 // Changes to recording serialization must keep imported originals usable after syncing.
 test("import preserves uploaded bytes and reads back source, duration and original filename", async (t) => {
   const id = "20261029100000-abcdefg";
+  const files = new Map();
+  store.setDataStorage({
+    saveData: async (key, value) => files.set(key, JSON.stringify(value)),
+    loadData: async (key) => JSON.parse(files.get(key)),
+  });
   const meetingAttrs = { [store.ATTR.id]: "meeting", [store.ATTR.status]: "draft" };
   const blocks = new Map();
   let uploaded;
@@ -69,5 +74,8 @@ test("import preserves uploaded bytes and reads back source, duration and origin
     assetPath: "assets/语音备忘录.m4a", originalName: file.name, transcriptionStatus: "idle",
   }]);
   assert.equal(recordings[0].startedAt, "");
+  assert.deepEqual(JSON.parse(files.get(`meetings/${recordings[0].blockId}-recording.json`)), {
+    seconds: 6000, sampleRate: 0, channels: 0, events: [],
+  });
   assert.deepEqual(uploaded, new Uint8Array(await file.arrayBuffer()));
 });

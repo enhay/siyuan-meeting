@@ -15,6 +15,7 @@ const TAB_ALL = "meetings";
 
 module.exports = class MeetingPlugin extends Plugin {
   async onload() {
+    meetingStore.setDataStorage(this);
     this.addIcons(ICONS);
     this.mobile = getFrontend() === "mobile";
     if (this.mobile) {

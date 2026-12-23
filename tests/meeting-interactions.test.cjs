@@ -42,7 +42,7 @@ test("retrying summary metadata save preserves a single result and refuses to ov
 test("replacing a synced summary uses native blocks when the SQL index still has the previous revision", async (t) => {
   const navigation = { id: "navigation", markdown: "((20261029100000-abcdefg '返回会议'))", attrs: { [store.ATTR.navigation]: "parent" } };
   let blocks = [navigation, { id: "old-summary-block", markdown: "原纪要", content: "原纪要" }];
-  t.mock.method(api, "listBlocksWithAttr", async () => [navigation]);
+  t.mock.method(api, "listBlocksWithAttr", async () => blocks.map((block) => ({ attrs: {}, ...block })));
   let attrs = {};
   t.mock.method(api, "listChildDocs", async () => [{ id: "summary", attrs }]);
   t.mock.method(api, "sql", async () => []);
